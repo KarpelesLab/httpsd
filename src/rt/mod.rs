@@ -150,6 +150,10 @@ pub struct Server {
     /// accepting, drains in-flight connections (bounded by a grace period), and
     /// returns from `run*`. `None` preserves the run-forever behavior.
     shutdown: Option<Shutdown>,
+    /// Seamless-upgrade coordination: inherited sockets to take over, and the
+    /// handle that hands this server's sockets to a new process.
+    #[cfg(all(unix, feature = "upgrade"))]
+    upgrade: Option<crate::upgrade::Upgrade>,
 }
 
 impl Server {
@@ -180,6 +184,8 @@ impl Server {
             #[cfg(any(feature = "rt-threadpool", feature = "h3"))]
             ready_tx: None,
             shutdown: None,
+            #[cfg(all(unix, feature = "upgrade"))]
+            upgrade: None,
         })
     }
 
@@ -331,6 +337,17 @@ impl Server {
         self
     }
 
+    /// Take part in seamless binary upgrades through `upgrade` (see the
+    /// [`upgrade`](crate::upgrade) module). The server takes over the matching
+    /// socket inherited from the process this one replaced instead of binding a
+    /// new one, and hands its sockets over when `upgrade` starts a new process —
+    /// at which point it stops accepting, drains, and `run*` returns.
+    #[cfg(all(unix, feature = "upgrade"))]
+    pub fn upgrade(mut self, upgrade: crate::upgrade::Upgrade) -> Server {
+        self.upgrade = Some(upgrade);
+        self
+    }
+
     /// Obtain a [`ReloadHandle`] for this server's reloadable certificate
     /// sources (its ACME manager and/or static [`ReloadableAcceptor`]). Call it
     /// after configuring TLS/ACME; the handle can move into a signal watcher and
@@ -398,14 +415,15 @@ impl Server {
     /// If an HTTP redirect listener is configured, it runs on its own thread.
     #[cfg(feature = "rt-threadpool")]
     pub fn run(self) -> Result<()> {
-        let listener = std::net::TcpListener::bind(self.addrs.as_slice())?;
+        let shutdown = self.shutdown.clone().unwrap_or_default();
+        let run = self.begin_run(&shutdown);
+        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
         let cfg = self.session_config();
         let tls_mode = self.tls_mode();
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
-        let shutdown = self.shutdown.clone().unwrap_or_default();
 
         if !self.http_addrs.is_empty() {
-            let http = std::net::TcpListener::bind(self.http_addrs.as_slice())?;
+            let http = run.tcp(TcpRole::Redirect, &self.http_addrs)?;
             let ctx = self.http_ctx();
             let redirect_limiter = Arc::clone(&limiter);
             let redirect_shutdown = shutdown.clone();
@@ -417,7 +435,7 @@ impl Server {
         // Both the main listener and (if any) the redirect listener are now
         // bound; the readiness signal is emitted inside `threadpool::run` right
         // before the accept loop.
-        threadpool::run(
+        let result = threadpool::run(
             listener,
             cfg,
             tls_mode,
@@ -425,7 +443,8 @@ impl Server {
             limiter,
             self.ready_tx,
             shutdown,
-        )
+        );
+        run.finish(result)
     }
 
     /// Run on a tokio runtime. Requires being called from within a tokio
@@ -435,15 +454,22 @@ impl Server {
         let cfg = self.session_config();
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
         let shutdown = self.shutdown.clone().unwrap_or_default();
-        tokio::run(
-            self.addrs.clone(),
+        let run = self.begin_run(&shutdown);
+        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
+        let result = tokio::run(
+            listener,
             cfg,
             limiter,
             #[cfg(feature = "tls")]
             self.tls,
             shutdown,
         )
-        .await
+        .await;
+        // An exec handover blocks here until the exec replaces the process;
+        // keep that off the async worker threads.
+        ::tokio::task::spawn_blocking(move || run.finish(result))
+            .await
+            .unwrap_or_else(|e| Err(Error::Io(std::io::Error::other(e))))
     }
 
     /// Run on a single-thread mio readiness event loop. Blocks the calling
@@ -453,14 +479,17 @@ impl Server {
         let cfg = self.session_config();
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
         let shutdown = self.shutdown.clone().unwrap_or_default();
-        mio::run(
-            self.addrs.clone(),
+        let run = self.begin_run(&shutdown);
+        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
+        let result = mio::run(
+            listener,
             cfg,
             limiter,
             #[cfg(feature = "tls")]
             self.tls,
             shutdown,
-        )
+        );
+        run.finish(result)
     }
 
     /// Run an HTTP/3 server on a QUIC/UDP event loop, listening on the same
@@ -478,7 +507,10 @@ impl Server {
         let certs = self.h3_cert_source()?;
         let cfg = self.session_config();
         let shutdown = self.shutdown.clone().unwrap_or_default();
-        quic::run(self.addrs.clone(), cfg, certs, self.ready_tx, shutdown)
+        let run = self.begin_run(&shutdown);
+        let socket = run.udp(&self.addrs)?;
+        let result = quic::run(socket, cfg, certs, self.ready_tx, shutdown);
+        run.finish(result)
     }
 
     #[cfg(feature = "h3")]
@@ -494,6 +526,88 @@ impl Server {
         Err(Error::Config(
             "HTTP/3 requires TLS: a static cert via .tls(), or ACME via .acme()".into(),
         ))
+    }
+}
+
+/// Which TCP socket of a server is being bound.
+#[cfg(any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio"))]
+#[derive(Clone, Copy)]
+enum TcpRole {
+    /// The main listener.
+    Main,
+    /// The plain-HTTP redirect listener.
+    #[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+    Redirect,
+}
+
+/// One `run*` call's binding and lifetime: with the `upgrade` feature it takes
+/// over inherited sockets and registers with the [`Upgrade`] handle; without
+/// it, it simply binds.
+///
+/// [`Upgrade`]: crate::upgrade::Upgrade
+#[cfg(any(
+    feature = "rt-threadpool",
+    feature = "rt-tokio",
+    feature = "rt-mio",
+    feature = "h3"
+))]
+struct Run {
+    #[cfg(all(unix, feature = "upgrade"))]
+    guard: Option<crate::upgrade::RunGuard>,
+}
+
+#[cfg(any(
+    feature = "rt-threadpool",
+    feature = "rt-tokio",
+    feature = "rt-mio",
+    feature = "h3"
+))]
+impl Server {
+    #[cfg_attr(not(all(unix, feature = "upgrade")), allow(unused_variables))]
+    fn begin_run(&self, shutdown: &Shutdown) -> Run {
+        Run {
+            #[cfg(all(unix, feature = "upgrade"))]
+            guard: self.upgrade.as_ref().map(|u| u.begin_run(shutdown)),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "rt-threadpool",
+    feature = "rt-tokio",
+    feature = "rt-mio",
+    feature = "h3"
+))]
+impl Run {
+    #[cfg(any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio"))]
+    fn tcp(&self, role: TcpRole, addrs: &[std::net::SocketAddr]) -> Result<std::net::TcpListener> {
+        #[cfg(all(unix, feature = "upgrade"))]
+        if let Some(guard) = &self.guard {
+            let role = match role {
+                TcpRole::Main => crate::upgrade::Role::Tcp,
+                TcpRole::Redirect => crate::upgrade::Role::Redirect,
+            };
+            return guard.tcp_listener(role, addrs);
+        }
+        let _ = role;
+        Ok(std::net::TcpListener::bind(addrs)?)
+    }
+
+    #[cfg(feature = "h3")]
+    fn udp(&self, addrs: &[std::net::SocketAddr]) -> Result<std::net::UdpSocket> {
+        #[cfg(all(unix, feature = "upgrade"))]
+        if let Some(guard) = &self.guard {
+            return guard.udp_socket(crate::upgrade::Role::Quic, addrs);
+        }
+        Ok(std::net::UdpSocket::bind(addrs)?)
+    }
+
+    fn finish(self, result: Result<()>) -> Result<()> {
+        #[cfg(all(unix, feature = "upgrade"))]
+        if let Some(guard) = self.guard {
+            return guard.finish(result);
+        }
+        result
     }
 }
 

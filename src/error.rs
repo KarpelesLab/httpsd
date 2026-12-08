@@ -23,6 +23,9 @@ pub enum Error {
     Config(String),
     /// An ACME certificate-management error (protocol, network, or CA error).
     Acme(String),
+    /// A seamless-upgrade (process handover) error. Only produced when the
+    /// `upgrade` feature is enabled.
+    Upgrade(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             Error::Compress(e) => write!(f, "compression error: {e}"),
             Error::Config(e) => write!(f, "config error: {e}"),
             Error::Acme(e) => write!(f, "acme error: {e}"),
+            Error::Upgrade(e) => write!(f, "upgrade error: {e}"),
         }
     }
 }

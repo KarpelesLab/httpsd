@@ -231,6 +231,46 @@ httpsd /srv/www -l 0.0.0.0:443 --http 0.0.0.0:80 \
 Drop `--acme-staging` for production Let's Encrypt; `--acme-directory URL` points
 at any other ACME CA. ACME currently runs under the thread-pool runtime.
 
+## Seamless upgrades
+
+With the `upgrade` feature (Unix), a server can hand its listening sockets to a new
+binary, so switching versions never refuses a connection. Make one
+`httpsd::upgrade::Upgrade` per process, early in `main`, and attach it to every server:
+
+```rust
+let upgrade = httpsd::upgrade::Upgrade::from_env()?; // inherits sockets if we're the new process
+Server::bind("0.0.0.0:443")?.upgrade(upgrade.clone()) /* … */ .run()?;
+```
+
+When a new binary is installed, start it in one of two ways:
+
+- `upgrade.spawn_with(|env| Command::new(bin).envs(env).spawn())` starts the new process
+  **alongside** this one. The sockets travel over a Unix socket. This process stops
+  accepting only once the new one reports it is serving, then finishes its in-flight
+  connections and `run()` returns. If the new binary fails to start, this process keeps
+  serving.
+- `upgrade.exec_with(|env| Command::new(bin).envs(env).exec())` replaces the process
+  **in place**, keeping its PID. In-flight connections finish first; meanwhile new
+  connections wait in the kernel backlog.
+
+This pairs with an auto-updater such as [rsupd](https://crates.io/crates/rsupd). Its
+`UpdaterBuilder::on_restart` hook hands you the freshly installed binary:
+
+```rust
+let u = upgrade.clone();
+rsupd::Updater::builder(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+    .fingerprint_hex("…")
+    .on_restart(move |restart| {
+        u.spawn_with(|env| restart.startup_delay(0).envs(env).spawn())
+            .map_err(|e| rsupd::Error::Other(e.to_string()))
+    })
+    .build()?
+    .spawn_auto_update(false);
+```
+
+Under systemd, prefer `exec_with`: with `spawn_with` the new process outlives the old
+main PID, which systemd's default `KillMode=control-group` would kill on exit.
+
 ## Configuration file
 
 ```toml
@@ -268,6 +308,7 @@ See [`samples/config.toml`](samples/config.toml).
 | `config`        |         | TOML configuration loading (pulled in by `cli`).         |
 | `rt-tokio`      |         | Asynchronous tokio runtime.                              |
 | `rt-mio`        |         | Single-thread mio event-loop runtime.                    |
+| `upgrade`       |         | Seamless binary upgrades (Unix): hand the sockets to a new process. |
 
 To use httpsd as a lean embeddable library — say, tokio HTTPS without the CLI:
 

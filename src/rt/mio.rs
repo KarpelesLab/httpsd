@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -150,13 +149,14 @@ impl Conn {
 
 /// Bind and serve on a single-thread mio event loop until a fatal error.
 pub(crate) fn run(
-    addrs: Vec<SocketAddr>,
+    listener: std::net::TcpListener,
     cfg: SessionConfig,
     limiter: Arc<common::PeerLimiter>,
     #[cfg(feature = "tls")] tls: Option<ReloadableAcceptor>,
     shutdown: Shutdown,
 ) -> Result<()> {
-    let mut listener = bind_first(&addrs)?;
+    listener.set_nonblocking(true)?;
+    let mut listener = TcpListener::from_std(listener);
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut listener, LISTENER, Interest::READABLE)?;
@@ -291,19 +291,6 @@ fn sweep_idle(poll: &Poll, conns: &mut HashMap<Token, Conn>, now: Instant) {
             let _ = poll.registry().deregister(&mut conn.stream);
         }
     }
-}
-
-fn bind_first(addrs: &[SocketAddr]) -> Result<TcpListener> {
-    let mut last = None;
-    for addr in addrs {
-        match TcpListener::bind(*addr) {
-            Ok(l) => return Ok(l),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last
-        .map(Error::Io)
-        .unwrap_or_else(|| Error::Config("no listen address".into())))
 }
 
 /// Drain the listener backlog. Returns `Some(instant)` when a descriptor

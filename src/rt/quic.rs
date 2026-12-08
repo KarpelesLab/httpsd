@@ -166,13 +166,12 @@ fn h3_conn_info(
 
 /// Bind a UDP socket and serve HTTP/3 until a fatal socket error.
 pub(crate) fn run(
-    addrs: Vec<SocketAddr>,
+    socket: UdpSocket,
     cfg: SessionConfig,
     certs: CertSource,
     ready: Option<Sender<()>>,
     shutdown: Shutdown,
 ) -> Result<()> {
-    let socket = bind_first(&addrs)?;
     // The UDP socket is bound; signal readiness before entering the event loop so
     // an external coordinator may drop privileges.
     if let Some(ready) = ready {
@@ -259,19 +258,6 @@ pub(crate) fn run(
         });
         pending.retain(|_, p| now.saturating_duration_since(p.since) < PENDING_INITIAL_TTL);
     }
-}
-
-fn bind_first(addrs: &[SocketAddr]) -> Result<UdpSocket> {
-    let mut last = None;
-    for addr in addrs {
-        match UdpSocket::bind(addr) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last
-        .map(Error::Io)
-        .unwrap_or_else(|| Error::Config("no listen address".into())))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -54,6 +54,11 @@ hardened-fs = ["dep:libc"]
 # ecosystem-standard `http` types (and `IntoResponse for http::Response` when
 # `router` is also on). Opt-in, since it adds the `http` dependency.
 http = ["dep:http"]
+# Seamless binary upgrades (Unix): hand the listening sockets to a new process
+# over IPC — alongside (spawn) or in place (exec) — so no connection attempt is
+# refused while switching binaries. Pairs with an auto-updater such as rsupd.
+# Needs `libc` for descriptor passing.
+upgrade = ["dep:libc"]
 # TOML configuration file loading.
 config = ["dep:serde", "dep:toml"]
 # The `httpsd` command-line binary. Pulls in config + the thread-pool runtime

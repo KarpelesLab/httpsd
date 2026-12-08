@@ -5,7 +5,6 @@
 //! async socket reads and writes. This reuses the exact same engine, TLS, and
 //! compression code paths as the blocking runtimes.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::rt::common::{self, IO_TIMEOUT, MIN_PROGRESS, READ_BUF};
 use crate::rt::shutdown::Shutdown;
 use crate::session::{Session, SessionConfig};
@@ -38,13 +37,14 @@ struct Shared {
 
 /// Bind and serve on a tokio runtime until a fatal listener error.
 pub(crate) async fn run(
-    addrs: Vec<SocketAddr>,
+    listener: std::net::TcpListener,
     cfg: SessionConfig,
     limiter: Arc<common::PeerLimiter>,
     #[cfg(feature = "tls")] tls: Option<ReloadableAcceptor>,
     shutdown: Shutdown,
 ) -> Result<()> {
-    let listener = bind_first(&addrs).await?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     let shared = Arc::new(Shared {
         cfg,
         #[cfg(feature = "tls")]
@@ -107,19 +107,6 @@ pub(crate) async fn run(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(())
-}
-
-async fn bind_first(addrs: &[SocketAddr]) -> Result<TcpListener> {
-    let mut last = None;
-    for addr in addrs {
-        match TcpListener::bind(addr).await {
-            Ok(l) => return Ok(l),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last
-        .map(Error::Io)
-        .unwrap_or_else(|| Error::Config("no listen address".into())))
 }
 
 async fn serve(mut stream: TcpStream, shared: &Shared) -> Result<()> {

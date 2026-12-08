@@ -35,18 +35,24 @@
 //! - `config` — load a [`ServerConfig`] from a TOML file.
 //! - `cli` — build the `httpsd` binary.
 //! - `rt-threadpool` (default), `rt-tokio`, `rt-mio` — runtime drivers.
+//! - `upgrade` — seamless binary upgrades (Unix): hand the sockets to a new
+//!   process, see [`upgrade`].
 
-// The crate is unsafe-free except for two optional modules that need `unsafe`
-// for libc syscalls: the `privdrop` module (setuid/setgid/chroot) and the
+// The crate is unsafe-free except for optional modules that need `unsafe` for
+// libc syscalls: the `privdrop` module (setuid/setgid/chroot), the
 // `hardened-fs` confined-open module (`openat2(RESOLVE_BENEATH)` in
-// `static_files`). When neither feature is on we keep the hard `forbid`; when
-// either is on we downgrade to `deny` so those scoped modules can opt back in
-// with a local `allow`.
+// `static_files`), and the `upgrade` module's descriptor passing
+// (`upgrade::sys`). When none of those features is on we keep the hard
+// `forbid`; otherwise we downgrade to `deny` so those scoped modules can opt
+// back in with a local `allow`.
 #![cfg_attr(
-    not(any(feature = "privdrop", feature = "hardened-fs")),
+    not(any(feature = "privdrop", feature = "hardened-fs", feature = "upgrade")),
     forbid(unsafe_code)
 )]
-#![cfg_attr(any(feature = "privdrop", feature = "hardened-fs"), deny(unsafe_code))]
+#![cfg_attr(
+    any(feature = "privdrop", feature = "hardened-fs", feature = "upgrade"),
+    deny(unsafe_code)
+)]
 #![warn(missing_docs)]
 
 pub mod error;
@@ -86,6 +92,9 @@ pub mod rt;
 
 #[cfg(feature = "privdrop")]
 pub mod privdrop;
+
+#[cfg(all(unix, feature = "upgrade"))]
+pub mod upgrade;
 
 pub use error::{Error, Result};
 pub use handler::Handler;
