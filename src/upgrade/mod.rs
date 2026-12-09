@@ -301,8 +301,11 @@ impl Upgrade {
                     let _ = child.kill();
                     let _ = child.wait();
                     Err(match exited {
-                        Some(status) if !matches!(e, Error::Upgrade(_)) => Error::Upgrade(format!(
-                            "the new process exited before taking over ({status})"
+                        // Platforms differ in how the death surfaces (reset on
+                        // send, or end of stream on the ready wait): report it
+                        // whichever way it showed up.
+                        Some(status) => Error::Upgrade(format!(
+                            "the new process exited before taking over ({status}): {e}"
                         )),
                         _ => e,
                     })
