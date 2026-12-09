@@ -41,6 +41,7 @@ const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x6;
 const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x7;
 
 // HTTP/3 error codes used for stream resets.
+const H3_REQUEST_REJECTED: u64 = 0x010b;
 const H3_REQUEST_INCOMPLETE: u64 = 0x010d;
 const H3_MESSAGE_ERROR: u64 = 0x010e;
 
@@ -85,7 +86,17 @@ pub struct H3Conn {
     conn_info: Option<Arc<ConnInfo>>,
     /// Fired when a stream body has new data to send.
     waker: Option<Waker>,
+    /// Refuse request streams not already tracked (a handover is draining
+    /// this connection so it can go quiescent).
+    refuse_new: bool,
 }
+
+/// Format version of [`H3Conn::export_state`]. Bump on any layout change; an
+/// importer rejects versions it does not know.
+const H3_STATE_VERSION: u8 = 1;
+/// Exact length of an exported H3 state: version, `started`, control-stream
+/// presence flag, control-stream ID.
+const H3_STATE_LEN: usize = 1 + 1 + 1 + 8;
 
 impl H3Conn {
     /// Create the HTTP/3 state for a freshly accepted QUIC connection.
@@ -102,7 +113,93 @@ impl H3Conn {
             reqs: BTreeMap::new(),
             conn_info: None,
             waker: None,
+            refuse_new: false,
         }
+    }
+
+    /// Whether the connection is *quiescent* at the HTTP/3 level, i.e. its
+    /// state can be [exported](Self::export_state): our control and QPACK
+    /// streams are open and no request stream has any work pending (nothing
+    /// half-received, no handler response still to write or finish).
+    ///
+    /// The QUIC layer checks the rest (no unacknowledged or unread stream
+    /// data), so a connection is transferable when both agree.
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.started && self.reqs.is_empty()
+    }
+
+    /// Refuse new request streams from now on (each is reset with
+    /// `H3_REQUEST_REJECTED`, which tells the client the request was not
+    /// processed and may be retried). Requests already being received or
+    /// answered complete normally. Used to bring a busy connection to
+    /// quiescence for a handover; idle connections never need it.
+    pub(crate) fn refuse_new_requests(&mut self) {
+        self.refuse_new = true;
+    }
+
+    /// Serialize the HTTP/3 state of a [quiescent](Self::is_quiescent)
+    /// connection, to be rebuilt by [`import_state`](Self::import_state) in
+    /// another process alongside the QUIC connection state.
+    ///
+    /// Only protocol state travels: whether our streams were opened and the
+    /// control stream's ID. QPACK carries nothing — we advertise a zero-size
+    /// dynamic table and never use one ourselves, so both coders are
+    /// stateless — and the peer's control/QPACK streams are only drained.
+    /// The limits and `Server` header come from the importer's
+    /// configuration; connection info and the waker are re-attached by the
+    /// runtime. Fails with [`Error::Tls`](crate::error::Error::Tls) unless
+    /// the connection is quiescent.
+    pub(crate) fn export_state(&self) -> Result<Vec<u8>> {
+        if !self.is_quiescent() {
+            return Err(crate::error::Error::Tls(
+                "h3: connection not quiescent".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(H3_STATE_LEN);
+        out.push(H3_STATE_VERSION);
+        out.push(u8::from(self.started));
+        out.push(u8::from(self.control_stream.is_some()));
+        out.extend_from_slice(&self.control_stream.unwrap_or(0).to_be_bytes());
+        Ok(out)
+    }
+
+    /// Rebuild the HTTP/3 state exported by [`export_state`](Self::export_state).
+    /// `limits` and `server_name` are the importer's own (as for
+    /// [`new`](Self::new)). Rejects an unknown format version or a malformed
+    /// state with [`Error::Tls`](crate::error::Error::Tls).
+    pub(crate) fn import_state(
+        state: &[u8],
+        limits: Limits,
+        server_name: Option<String>,
+    ) -> Result<H3Conn> {
+        let bad = |why: &str| crate::error::Error::Tls(format!("h3: import: {why}"));
+        match state.first() {
+            Some(&H3_STATE_VERSION) => {}
+            Some(v) => return Err(bad(&format!("unsupported state version {v}"))),
+            None => return Err(bad("empty state")),
+        }
+        if state.len() != H3_STATE_LEN {
+            return Err(bad("bad state length"));
+        }
+        let flag = |b: u8| match b {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("bad flag")),
+        };
+        let started = flag(state[1])?;
+        let has_control = flag(state[2])?;
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&state[3..11]);
+        let id = u64::from_be_bytes(id);
+        // Our control stream is server-initiated unidirectional (low bits
+        // 0b11); a started connection always has one.
+        if started != has_control || (has_control && id & 0x3 != 0x3) {
+            return Err(bad("inconsistent state"));
+        }
+        let mut h3 = H3Conn::new(limits, server_name);
+        h3.started = started;
+        h3.control_stream = has_control.then_some(id);
+        Ok(h3)
     }
 
     /// Attach connection info (addresses, TLS details) to every request this
@@ -212,6 +309,13 @@ impl H3Conn {
         if !self.reqs.contains_key(&id) && self.reqs.len() >= MAX_REQ_STREAMS {
             let _ = quic.stop_sending(StreamId(id), H3_REQUEST_INCOMPLETE);
             let _ = quic.reset(StreamId(id), H3_REQUEST_INCOMPLETE);
+            return;
+        }
+        // Draining for a handover: refuse new requests outright (the client
+        // may retry them, RFC 9114 §4.1.1).
+        if self.refuse_new && !self.reqs.contains_key(&id) {
+            let _ = quic.stop_sending(StreamId(id), H3_REQUEST_REJECTED);
+            let _ = quic.reset(StreamId(id), H3_REQUEST_REJECTED);
             return;
         }
         let over = {
@@ -550,5 +654,72 @@ mod tests {
         let mut buf = Vec::new();
         write_frame(&mut buf, FRAME_HEADERS, &payload);
         assert!(h3.parse_request(&buf).is_err());
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            max_header_bytes: 1024,
+            max_body_bytes: 4096,
+        }
+    }
+
+    #[test]
+    fn fresh_connection_is_not_quiescent() {
+        let h3 = H3Conn::new(limits(), None);
+        assert!(!h3.is_quiescent(), "streams not opened yet");
+        assert!(h3.export_state().is_err());
+    }
+
+    #[test]
+    fn pending_request_blocks_export() {
+        let mut h3 = H3Conn::new(limits(), None);
+        h3.started = true;
+        h3.control_stream = Some(3);
+        h3.reqs.insert(0, ReqStream::default());
+        assert!(!h3.is_quiescent());
+        assert!(h3.export_state().is_err());
+        h3.reqs.clear();
+        assert!(h3.is_quiescent());
+    }
+
+    #[test]
+    fn state_round_trip() {
+        let mut h3 = H3Conn::new(limits(), Some("srv".into()));
+        h3.started = true;
+        h3.control_stream = Some(7);
+        let state = h3.export_state().unwrap();
+        assert_eq!(state.len(), H3_STATE_LEN);
+        let back = H3Conn::import_state(&state, limits(), Some("srv2".into())).unwrap();
+        assert!(back.started);
+        assert_eq!(back.control_stream, Some(7));
+        assert!(back.reqs.is_empty());
+        assert!(back.is_quiescent());
+        assert_eq!(back.server_name.as_deref(), Some("srv2"));
+        assert_eq!(back.limits.max_header_bytes, 1024);
+    }
+
+    #[test]
+    fn import_rejects_bad_states() {
+        let mut h3 = H3Conn::new(limits(), None);
+        h3.started = true;
+        h3.control_stream = Some(3);
+        let good = h3.export_state().unwrap();
+
+        let mut future = good.clone();
+        future[0] = H3_STATE_VERSION + 1;
+        assert!(H3Conn::import_state(&future, limits(), None).is_err());
+        assert!(H3Conn::import_state(&[], limits(), None).is_err());
+        assert!(H3Conn::import_state(&good[..5], limits(), None).is_err());
+        let mut flag = good.clone();
+        flag[1] = 2;
+        assert!(H3Conn::import_state(&flag, limits(), None).is_err());
+        // A client-initiated stream ID can't be our control stream.
+        let mut id = good.clone();
+        id[10] = 2;
+        assert!(H3Conn::import_state(&id, limits(), None).is_err());
+        // Started without a control stream is inconsistent.
+        let mut nocontrol = good;
+        nocontrol[2] = 0;
+        assert!(H3Conn::import_state(&nocontrol, limits(), None).is_err());
     }
 }
