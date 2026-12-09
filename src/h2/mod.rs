@@ -6,5 +6,6 @@
 
 mod conn;
 mod frame;
+mod handover;
 
 pub use conn::H2Conn;
