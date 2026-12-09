@@ -188,6 +188,9 @@ pub(crate) async fn run(
             }
             Some(adopted) = adopt_rx.recv() => spawn_adopted(adopted, &shared, &limiter),
             _ = triggered.wait_for(|t| *t) => {}
+            // A pause cancels the pending accept at once: during an upgrade's
+            // probation the new process takes every new connection.
+            _ = paused.changed() => {}
         }
     }
 

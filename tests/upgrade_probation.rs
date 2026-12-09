@@ -390,10 +390,20 @@ fn crash_rolls_back_on(run: fn(Server) -> httpsd::Result<()>) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if get(addr, "/").is_ok_and(|b| b.starts_with("gen2:")) {
-                    // All of them: this process accepts none meanwhile.
-                    for _ in 0..20 {
+                    // All of them once this process paused: the new one
+                    // answers before it reports ready (and this process
+                    // pauses), so a few early ones may still land here —
+                    // but then a long run goes to the new process only.
+                    let mut in_a_row = 0;
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while in_a_row < 20 {
+                        assert!(Instant::now() < until, "this process kept accepting");
                         let body = get(addr, "/").unwrap();
-                        assert!(body.starts_with("gen2:"), "{body}");
+                        in_a_row = if body.starts_with("gen2:") {
+                            in_a_row + 1
+                        } else {
+                            0
+                        };
                     }
                     served_new.store(true, Ordering::SeqCst);
                     break;
