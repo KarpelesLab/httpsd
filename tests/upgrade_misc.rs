@@ -29,6 +29,8 @@ const KIND: &str = "HTTPSD_TEST_KIND";
 const DIR: &str = "HTTPSD_TEST_DIR";
 /// Redirect servers: `1` serves content over HTTP (`allow_http`).
 const ALLOW: &str = "HTTPSD_TEST_ALLOW_HTTP";
+/// The migration timeout in milliseconds (unset or `0`: the default).
+const MIGRATION_MS: &str = "HTTPSD_TEST_MIGRATION_MS";
 /// The host the ACME store holds a certificate for.
 #[cfg(feature = "acme")]
 const HOST: &str = "upgrade.test";
@@ -58,6 +60,8 @@ struct Setup {
     http_port: u16,
     dir: String,
     allow_http: bool,
+    /// The servers' migration timeout in milliseconds (`0`: the default).
+    migration_ms: u64,
 }
 
 impl Setup {
@@ -74,6 +78,7 @@ impl Setup {
             http_port: var(HTTP_PORT).parse().unwrap_or(0),
             dir: var(DIR),
             allow_http: var(ALLOW) == "1",
+            migration_ms: var(MIGRATION_MS).parse().unwrap_or(0),
         }
     }
 
@@ -87,6 +92,7 @@ impl Setup {
             .env(HTTP_PORT, self.http_port.to_string())
             .env(DIR, &self.dir)
             .env(ALLOW, if self.allow_http { "1" } else { "" })
+            .env(MIGRATION_MS, self.migration_ms.to_string())
             .stdout(Stdio::null());
         cmd
     }
@@ -115,6 +121,9 @@ impl Setup {
 /// `/exec` (old exec-mode role) triggers an in-place handover, and `/slow`
 /// streams a chunked body over ~2 s, ending with `<generation>:<pid>`.
 fn serve(generation: &'static str, setup: &Setup, upgrade: Upgrade) -> httpsd::Result<()> {
+    if setup.migration_ms > 0 {
+        upgrade.set_migration_timeout(Duration::from_millis(setup.migration_ms));
+    }
     let u = upgrade.clone();
     let me = format!("{generation}:{}", std::process::id());
     let server = Server::bind((setup.ip, setup.port))?
@@ -625,6 +634,7 @@ fn acme_handover(exec: bool) {
         http_port: 0,
         dir: dir.clone(),
         allow_http: false,
+        migration_ms: 0,
     };
     let upgrade = Upgrade::new();
     let (old, mut old_child) = if exec {
@@ -695,6 +705,54 @@ fn acme_exec_moves_open_tls_connection() {
     acme_handover(true);
 }
 
+/// Exec mode: a client that connected to the ACME listener but never sends
+/// its ClientHello does not hold the exec back past the migration deadline
+/// (it used to, for the whole 10 s ClientHello deadline). Having no TLS state
+/// to hand over, it is closed at the deadline.
+#[cfg(feature = "acme")]
+#[test]
+fn acme_exec_not_delayed_by_silent_connection() {
+    let (dir, _) = acme_store();
+    let mut setup = Setup {
+        kind: "acme",
+        ip: IpAddr::from([127, 0, 0, 1]),
+        port: 0,
+        http_port: 0,
+        dir: dir.clone(),
+        allow_http: false,
+        migration_ms: 1000,
+    };
+    let mut old = start_exec_old(&mut setup);
+    let pid = old.id();
+    let _reap = Reaper(pid);
+
+    let mut silent =
+        TcpStream::connect_timeout(&setup.main_addr(), Duration::from_secs(5)).unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    // Let a worker take it and start waiting for its ClientHello.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = Instant::now();
+    assert_eq!(setup.fetch("/exec").unwrap(), "execing");
+    wait_for_generation(&setup, "gen2");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(6), "exec delayed: {took:?}");
+
+    // The silent connection was closed, not left open.
+    match silent.read(&mut [0u8; 16]) {
+        Ok(0) => {}
+        Ok(n) => panic!("{n} unexpected bytes"),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+    }
+
+    let _ = setup.fetch("/quit");
+    let status = old.wait().unwrap();
+    assert!(status.success(), "{status}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // --- redirect listener -------------------------------------------------------
 
 fn redirect_setup(allow_http: bool) -> Setup {
@@ -705,6 +763,7 @@ fn redirect_setup(allow_http: bool) -> Setup {
         http_port: 0,
         dir: String::new(),
         allow_http,
+        migration_ms: 0,
     }
 }
 

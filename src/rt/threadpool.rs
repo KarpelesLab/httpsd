@@ -269,8 +269,8 @@ fn handle_acme(
     mgr: &crate::acme::AcmeManager,
 ) -> Result<()> {
     // Peek the ClientHello, then choose a certificate by SNI/ALPN.
-    let Some((initial, info)) = route::read_client_hello(&mut stream)? else {
-        return Ok(()); // not TLS / closed early / handshake-phase deadline
+    let Some((initial, info)) = route::read_client_hello(&mut stream, shared.port.as_ref())? else {
+        return Ok(()); // not TLS / closed early / a deadline passed
     };
     // `read_client_hello` clamped the read timeout to its own deadline; restore
     // the normal inactivity timeout for the rest of the connection.
