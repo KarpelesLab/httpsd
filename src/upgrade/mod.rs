@@ -23,10 +23,13 @@
 //! each as soon as it is idle. The processes share the UDP socket; in spawn
 //! mode the new process forwards the datagrams of the old one's connections
 //! back to it until they have moved, so a response in flight completes. An
-//! old HTTP/3 server stops once it has no connection left or at the
-//! migration timeout (connections still busy then are lost: their clients
-//! reconnect). In exec mode it refuses new requests meanwhile (clients retry
-//! them).
+//! old HTTP/3 server stops once it has no connection left. In spawn mode a
+//! connection still busy at the migration timeout is finished by the old
+//! process (and still moves if it becomes idle), up to the [HTTP/3 drain
+//! timeout](Upgrade::set_h3_drain_timeout); connections left then are closed
+//! and their clients reconnect. In exec mode the old server refuses new
+//! requests meanwhile (clients retry them) and closes the connections still
+//! busy at the migration timeout.
 //!
 //! Two ways to start the new process:
 //!
@@ -142,6 +145,11 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// handed over, unless changed with [`Upgrade::set_migration_timeout`].
 pub const DEFAULT_MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Spawn mode: how long the old process keeps serving HTTP/3 connections that
+/// never became idle enough to move, unless changed with
+/// [`Upgrade::set_h3_drain_timeout`].
+pub const DEFAULT_H3_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// How long the new process waits for the old one to send its sockets.
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the new process (to notice it exiting).
@@ -188,6 +196,7 @@ struct State {
     phase: Phase,
     ready_timeout: Option<Duration>,
     migration_timeout: Option<Duration>,
+    h3_drain_timeout: Option<Duration>,
     /// Old process: connections are being handed over.
     migrate: Option<Migrate>,
     /// Exec mode: connections collected for the new image.
@@ -360,6 +369,22 @@ impl Upgrade {
         self.lock().migration_timeout = Some(timeout);
     }
 
+    /// Spawn mode: set how long, counted from the handover, the old process
+    /// keeps serving HTTP/3 connections that are still busy at the
+    /// [migration timeout](Self::set_migration_timeout) (default
+    /// [`DEFAULT_H3_DRAIN_TIMEOUT`]; never less than the migration timeout).
+    ///
+    /// Such a connection (a long download, a long poll, requests back to
+    /// back) stays with the old process — the new one keeps forwarding its
+    /// datagrams — and still moves if it becomes idle; it is otherwise
+    /// served until it closes or times out. Past this bound the old process
+    /// closes those left (their clients reconnect, to the new process) and
+    /// its [`run_h3`](crate::Server::run_h3) returns, so a connection that
+    /// never rests cannot keep it alive forever.
+    pub fn set_h3_drain_timeout(&self, timeout: Duration) {
+        self.lock().h3_drain_timeout = Some(timeout);
+    }
+
     /// Tell the process we replaced that this one is serving, so it stops
     /// accepting. Sent automatically once every inherited socket has been
     /// claimed by a server; call this when the new configuration no longer uses
@@ -393,7 +418,7 @@ impl Upgrade {
         F: FnOnce(Vec<(String, String)>) -> std::result::Result<Child, E>,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (snapshot, timeout, migration_timeout, quic_generation) = {
+        let (snapshot, timeout, migration_timeout, h3_drain_timeout, quic_generation) = {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return Err(bad("an upgrade is already in progress"));
@@ -403,6 +428,7 @@ impl Upgrade {
                 snapshot(&st),
                 st.ready_timeout.unwrap_or(DEFAULT_READY_TIMEOUT),
                 st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
+                st.h3_drain_timeout.unwrap_or(DEFAULT_H3_DRAIN_TIMEOUT),
                 quic::own_generation(&st),
             )
         };
@@ -458,7 +484,11 @@ impl Upgrade {
                 let channel = if peer.takes_conns {
                     // Keep the channel: connections go over it as they become
                     // idle, until every server has stopped (or the deadline).
-                    let deadline = Instant::now() + migration_timeout;
+                    let now = Instant::now();
+                    let deadline = now + migration_timeout;
+                    // Busy HTTP/3 connections are served past the deadline,
+                    // up to this bound.
+                    let h3_until = deadline.max(now + h3_drain_timeout);
                     let channel = Arc::new(Mutex::new(
                         ours.set_write_timeout(Some(CONN_SEND_TIMEOUT))
                             .is_ok()
@@ -470,7 +500,7 @@ impl Upgrade {
                         peer_features: peer.features,
                     });
                     self.inner.migrating.store(true, Ordering::SeqCst);
-                    Some((channel, deadline))
+                    Some((channel, deadline, h3_until))
                 } else {
                     // Best effort: an older new process does not listen for it.
                     let _ = send_frame(&ours, kind::DONE, &[], &[]);
@@ -483,10 +513,10 @@ impl Upgrade {
                         s.trigger();
                     }
                 }
-                if let Some((channel, deadline)) = channel {
+                if let Some((channel, deadline, h3_until)) = channel {
                     if quic_reader.is_some() {
                         let out = quic::Out::Spawn(Arc::clone(&channel));
-                        quic::start_handover(self, &mut st, out, deadline, quic_reader);
+                        quic::start_handover(self, &mut st, out, deadline, h3_until, quic_reader);
                     }
                     let upgrade = self.clone();
                     std::thread::spawn(move || upgrade.finish_spawn(channel, deadline));
@@ -505,8 +535,9 @@ impl Upgrade {
     /// Spawn mode, after the new process took over: once every server has
     /// stopped (all connections handed over or finished) or the migration
     /// deadline passed, tell the new process nothing more follows. HTTP/3
-    /// loops are always waited for: their connections depend on the channel
-    /// (they stop by the deadline themselves).
+    /// loops are always waited for, past the deadline too: their connections
+    /// depend on the datagrams forwarded over the channel (they stop by the
+    /// [drain timeout](Self::set_h3_drain_timeout) at the latest).
     fn finish_spawn(&self, channel: Arc<Mutex<Option<UnixStream>>>, deadline: Instant) {
         let mut st = self.lock();
         while !st.runs.is_empty() || st.quic.busy > 0 {
@@ -595,7 +626,8 @@ impl Upgrade {
                         }
                     }
                     let quic_generation = quic::own_generation(&st);
-                    quic::start_handover(self, &mut st, quic::Out::Exec, deadline, None);
+                    let out = quic::Out::Exec;
+                    quic::start_handover(self, &mut st, out, deadline, deadline, None);
                     (s, quic_generation)
                 }
                 Err(e) => return e,

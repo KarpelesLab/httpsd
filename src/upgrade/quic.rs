@@ -12,14 +12,31 @@
 //!   old loops keep serving their connections that way (responses leave the
 //!   shared socket directly) and export each one as soon as it is quiescent
 //!   (`QUIC_CONN`); the new process imports it and carries on. An old loop
-//!   stops once it holds no connection or at the migration deadline (its
-//!   remaining connections are then lost: they time out on the client, which
-//!   reconnects). `DONE` follows only after every old loop stopped, so
-//!   forwarding never ends while the old process still owns a connection.
+//!   stops once it holds no connection. A connection still busy at the
+//!   migration deadline (a long download, a long poll, requests back to
+//!   back) is not cut: like a busy TCP connection it is finished by the old
+//!   process, which keeps serving it — and still moves it should it become
+//!   quiescent — until it closes or times out, up to the drain timeout
+//!   (`Upgrade::set_h3_drain_timeout`). There the loop closes those left
+//!   (`CONNECTION_CLOSE`, so their clients reconnect at once, to the new
+//!   process) and stops. `DONE` follows only after every old loop stopped,
+//!   so forwarding never ends while the old process still owns a connection
+//!   (the new process has no timer of its own on it).
 //! * **Exec mode.** The loops keep reading, refuse new requests (clients
 //!   retry them), export their connections as they quiesce, and stop once
-//!   empty or at the deadline; the exported connections go into the state
-//!   file and the new image imports them.
+//!   empty or at the deadline, closing those left; the exported connections
+//!   go into the state file and the new image imports them.
+//!
+//! Spawn mode does not refuse new requests, not even past the deadline.
+//! Refusing (`H3_REQUEST_REJECTED`) does not make a connection quiescent
+//! when its client keeps it busy: the client retries on the same connection
+//! as soon as it reads the rejection, its retry rides along with the ACK
+//! that would have let the connection go idle, gets rejected in turn, and
+//! so on — every request would bounce until the drain timeout instead of
+//! being served. A client that pauses between requests lets the connection
+//! move without being nudged. (Exec mode refuses because it cannot serve
+//! anything past its deadline: a rejected request is at least retried
+//! against the new image.)
 //!
 //! A connection from a build that issued no generation-tagged connection IDs
 //! (httpsd ≤ 0.2.1) cannot be told apart and is not moved.
@@ -40,6 +57,10 @@ const FORWARD_QUEUE: usize = 4096;
 /// empty.
 #[cfg(feature = "h3")]
 const WATCH_POLL: Duration = Duration::from_millis(20);
+/// Old process: how long a loop giving up on its connections may take to
+/// send their `CONNECTION_CLOSE`.
+#[cfg(feature = "h3")]
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// Old process: how long a stopping loop may take to hand back what it
 /// exported last.
 #[cfg(feature = "h3")]
@@ -283,7 +304,9 @@ pub(super) enum Out {
 }
 
 /// The old process hands over: every HTTP/3 loop starts moving its
-/// connections to `out` until it is empty or `deadline`, then stops. In
+/// connections to `out` until it is empty or `until`, then closes those left
+/// and stops. `deadline` is the migration deadline (`until` in exec mode;
+/// in spawn mode busy connections are served past it, up to `until`). In
 /// spawn mode (`reader` set: the channel end the new process forwards
 /// datagrams on, with what was read past READY) the loops stop reading the
 /// shared socket first. Counts the watchers in `QuicState::busy`.
@@ -292,6 +315,7 @@ pub(super) fn start_handover(
     st: &mut State,
     out: Out,
     deadline: Instant,
+    until: Instant,
     reader: Option<(UnixStream, FrameReader)>,
 ) {
     #[cfg(feature = "h3")]
@@ -328,7 +352,7 @@ pub(super) fn start_handover(
                 .name("httpsd-upgrade-quic".into())
                 .spawn({
                     let l = l.clone();
-                    move || watch(&upgrade, &l, &out, deadline)
+                    move || watch(&upgrade, &l, &out, deadline, until)
                 });
             if spawned.is_err() {
                 // Nobody moves its connections: just stop it.
@@ -338,7 +362,7 @@ pub(super) fn start_handover(
         }
     }
     #[cfg(not(feature = "h3"))]
-    let _ = (upgrade, st, out, deadline, reader);
+    let _ = (upgrade, st, out, deadline, until, reader);
 }
 
 /// Spawn mode, old process, after `DONE`: stop reading forwarded datagrams.
@@ -352,24 +376,44 @@ pub(super) fn end_spawn(st: &mut State) {
 }
 
 /// Move one loop's connections to `out` as they quiesce, until it holds
-/// none or `deadline`; then stop it.
+/// none or `until` (past the migration `deadline` it keeps serving those
+/// still busy); then close those left and stop it.
 #[cfg(feature = "h3")]
-fn watch(upgrade: &Upgrade, l: &QuicLoop, out: &Out, deadline: Instant) {
+fn watch(upgrade: &Upgrade, l: &QuicLoop, out: &Out, deadline: Instant, until: Instant) {
     let (tx, rx) = mpsc::channel();
+    let mut warned = false;
     if l.handle.export_quiescent(tx).is_ok() {
         loop {
             match rx.recv_timeout(WATCH_POLL) {
                 Ok(blob) => deliver(upgrade, l.addr, out, &blob),
                 Err(RecvTimeoutError::Timeout) => {
-                    if l.handle.connection_count() == 0
-                        || Instant::now() >= deadline
-                        || l.stop.is_triggered()
-                    {
+                    let (left, now) = (l.handle.connection_count(), Instant::now());
+                    if left == 0 || now >= until || l.stop.is_triggered() {
                         break;
+                    }
+                    if now >= deadline && !warned {
+                        warned = true;
+                        eprintln!(
+                            "httpsd: upgrade: {left} HTTP/3 connection(s) on {} still busy \
+                             at the migration timeout; serving them here until they finish",
+                            l.addr
+                        );
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+        }
+    }
+    let left = l.handle.connection_count();
+    if left > 0 && !l.stop.is_triggered() {
+        // Given up on: tell their clients, which then reconnect (to the new
+        // process) at once rather than at their idle timeout.
+        eprintln!(
+            "httpsd: upgrade: closing {left} HTTP/3 connection(s) on {} not moved",
+            l.addr
+        );
+        if let Ok(sent) = l.handle.close_all() {
+            let _ = sent.recv_timeout(CLOSE_GRACE);
         }
     }
     l.stop.trigger();
@@ -380,13 +424,6 @@ fn watch(upgrade: &Upgrade, l: &QuicLoop, out: &Out, deadline: Instant) {
             Ok(blob) => deliver(upgrade, l.addr, out, &blob),
             Err(_) => break,
         }
-    }
-    let left = l.handle.connection_count();
-    if left > 0 {
-        eprintln!(
-            "httpsd: upgrade: {left} HTTP/3 connection(s) on {} not moved",
-            l.addr
-        );
     }
     let mut st = upgrade.lock();
     st.quic.busy -= 1;

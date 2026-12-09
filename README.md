@@ -273,10 +273,16 @@ share the UDP socket, and every connection ID starts with the issuing process's
 process reads the socket and passes the old one's datagrams back to it over the
 handover channel; the old process keeps serving its connections that way (a
 response in flight completes) and moves each one as soon as it is idle. It stops
-once it has none left, or at the migration timeout (connections still busy then are
-lost; the client reconnects). With `exec_with`, the old process refuses new HTTP/3
-requests (clients retry them), moves its connections into the new image as they
-become idle, and closes the rest at the migration timeout. Upgrading *from* httpsd
+once it has none left. A connection still busy at the migration timeout (a long
+download, a long poll, requests back to back) is finished by the old process, like a
+busy TCP connection: it is served until it closes or times out, and still moves if it
+becomes idle meanwhile. `upgrade.set_h3_drain_timeout(…)` (default 10 min from the
+handover) bounds this: connections left then are closed (`CONNECTION_CLOSE`, so the
+clients reconnect at once, to the new binary) and the old `run_h3()` returns. New
+requests are not refused meanwhile — a client retries a rejected request on the same
+connection right away, which keeps it just as busy. With `exec_with`, the old
+process refuses new HTTP/3 requests (clients retry them), moves its connections into
+the new image as they become idle, and closes the rest at the migration timeout. Upgrading *from* httpsd
 0.2.1 or older moves no HTTP/3 connection (those versions neither export them nor
 tag their connection IDs): they are dropped and the clients reconnect.
 
