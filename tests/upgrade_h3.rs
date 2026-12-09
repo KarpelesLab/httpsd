@@ -29,6 +29,8 @@ const ROLE: &str = "HTTPSD_TEST_ROLE";
 const PORT: &str = "HTTPSD_TEST_PORT";
 /// Chunks (100 ms apart) of the `/slow` streaming response.
 const SLOW_CHUNKS: usize = 20;
+/// Chunks (100 ms apart) of the `/slower` streaming response.
+const SLOWER_CHUNKS: usize = 50;
 
 /// Arguments that make a re-run of this test binary execute only `role_entry`.
 fn role_args() -> [&'static str; 4] {
@@ -46,26 +48,29 @@ fn free_udp_port() -> u16 {
 /// An HTTP/3 server over a fresh self-signed certificate (each process has
 /// its own) answering `<generation>:<pid>`; `/quit` exits the process,
 /// `/exec` triggers an in-place handover (old exec-mode role), and `/slow`
-/// streams a body over ~2 s, ending with `<generation>:<pid>`.
+/// (`/slower`) streams a body over ~2 s (~5 s), ending with
+/// `<generation>:<pid>`.
 fn serve_h3(generation: &'static str, port: u16, upgrade: Upgrade) -> httpsd::Result<()> {
     let u = upgrade.clone();
+    let slow = move |chunks: usize| {
+        let (tx, body) = httpsd::Body::channel();
+        std::thread::spawn(move || {
+            for i in 0..chunks {
+                std::thread::sleep(Duration::from_millis(100));
+                if tx.send(format!("chunk{i}\n")).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(format!("{generation}:{}", std::process::id()));
+            tx.finish();
+        });
+        Response::new(httpsd::StatusCode::OK).body(body)
+    };
     Server::bind(("127.0.0.1", port))?
         .tls(httpsd::tls::TlsAcceptor::self_signed(&["localhost"])?)
         .handler(move |req: &Request| match req.path() {
-            "/slow" => {
-                let (tx, body) = httpsd::Body::channel();
-                std::thread::spawn(move || {
-                    for i in 0..SLOW_CHUNKS {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if tx.send(format!("chunk{i}\n")).is_err() {
-                            return;
-                        }
-                    }
-                    let _ = tx.send(format!("{generation}:{}", std::process::id()));
-                    tx.finish();
-                });
-                Response::new(httpsd::StatusCode::OK).body(body)
-            }
+            "/slow" => slow(SLOW_CHUNKS),
+            "/slower" => slow(SLOWER_CHUNKS),
             "/quit" => {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(100));
@@ -487,6 +492,114 @@ fn spawn_finishes_then_moves_busy_h3_connection() {
         assert_eq!(client.body("/").unwrap(), format!("gen2:{new}"));
     }
     let _ = client.body("/quit");
+}
+
+/// Start a `/slower` request on `client` and wait for its first chunk.
+fn start_slower(client: &mut H3Client) -> (StreamId, Vec<u8>) {
+    let id = client.start("/slower").unwrap();
+    let mut raw = Vec::new();
+    let fin = client
+        .read(id, &mut raw, Duration::from_secs(5), |raw| {
+            raw.windows(6).any(|w| w == b"chunk0")
+        })
+        .unwrap();
+    assert!(!fin, "the response must still be streaming");
+    (id, raw)
+}
+
+/// Spawn mode: a response still streaming well past the migration timeout
+/// is not cut — the old process keeps serving it, the new one forwarding its
+/// datagrams — and once it is done the connection still moves: a later
+/// request on it is answered by the new process.
+#[test]
+fn spawn_serves_busy_h3_connection_past_the_migration_timeout() {
+    let upgrade = Upgrade::new();
+    upgrade.set_migration_timeout(Duration::from_secs(1));
+    let (addr, old) = start_local(&upgrade);
+    let me = std::process::id();
+
+    let mut client = H3Client::connect(addr).unwrap();
+    let (id, mut raw) = start_slower(&mut client);
+    let spawner = spawn_new(&upgrade, addr.port());
+    // Keep reading while the new process starts; note when it took over.
+    let mut ready_at = None;
+    let give_up = Instant::now() + Duration::from_secs(15);
+    let fin = loop {
+        assert!(
+            client.quic.close_info().is_none(),
+            "the connection was cut: {:?}",
+            client.quic.close_info()
+        );
+        assert!(Instant::now() < give_up, "the response never ended");
+        let fin = client
+            .read(id, &mut raw, Duration::from_secs(15), |_| true)
+            .unwrap();
+        if ready_at.is_none() && spawner.is_finished() {
+            ready_at = Some(Instant::now());
+        }
+        if fin {
+            break fin;
+        }
+        client.settle(Duration::from_millis(10));
+    };
+    assert!(fin);
+    let ready_at = ready_at.expect("the new process took over before the stream ended");
+    assert!(
+        ready_at.elapsed() > Duration::from_millis(1500),
+        "the stream must outlast the migration timeout (test too slow?)"
+    );
+    let (status, body) = parse_response(&raw).unwrap();
+    assert_eq!(status, 200);
+    let mut expect: String = (0..SLOWER_CHUNKS).map(|i| format!("chunk{i}\n")).collect();
+    expect.push_str(&format!("gen1:{me}"));
+    assert_eq!(body, expect, "served intact by the old process");
+    let new = spawner.join().unwrap();
+
+    // Then the connection moves after all, and the old server stops.
+    settle_until_finished(&mut client, &old);
+    old.join().unwrap().unwrap();
+    for _ in 0..2 {
+        assert_eq!(client.body("/").unwrap(), format!("gen2:{new}"));
+    }
+    let _ = client.body("/quit");
+}
+
+/// Spawn mode: the HTTP/3 drain timeout bounds how long the old process
+/// serves a connection that never rests: it is then closed (the client is
+/// told, so it can reconnect at once) and the old server returns; fresh
+/// connections reach the new process.
+#[test]
+fn spawn_closes_busy_h3_connection_at_the_drain_timeout() {
+    let upgrade = Upgrade::new();
+    upgrade.set_migration_timeout(Duration::from_millis(500));
+    upgrade.set_h3_drain_timeout(Duration::from_millis(1500));
+    let (addr, old) = start_local(&upgrade);
+
+    let mut client = H3Client::connect(addr).unwrap();
+    let (id, mut raw) = start_slower(&mut client);
+    let started = Instant::now();
+    let spawner = spawn_new(&upgrade, addr.port());
+    let err = client
+        .read(id, &mut raw, Duration::from_secs(15), |_| false)
+        .unwrap_err();
+    assert_eq!(err, "connection closed");
+    let info = client.quic.close_info().expect("closed by the server");
+    assert_eq!(info.initiator, purecrypto::quic::CloseInitiator::Peer);
+    assert_eq!(info.error_code, 0x100, "H3_NO_ERROR");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "cut at the drain timeout, before the response would have ended"
+    );
+    let new = spawner.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !old.is_finished() {
+        assert!(Instant::now() < deadline, "the old server lingered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    old.join().unwrap().unwrap();
+    assert_eq!(fetch(addr, "/").unwrap(), format!("gen2:{new}"));
+    let _ = fetch(addr, "/quit");
 }
 
 /// Exec mode: an idle HTTP/3 connection survives the in-place exec — the
