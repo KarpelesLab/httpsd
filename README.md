@@ -246,12 +246,23 @@ When a new binary is installed, start it in one of two ways:
 
 - `upgrade.spawn_with(|env| Command::new(bin).envs(env).spawn())` starts the new process
   **alongside** this one. The sockets travel over a Unix socket. This process stops
-  accepting only once the new one reports it is serving, then finishes its in-flight
-  connections and `run()` returns. If the new binary fails to start, this process keeps
-  serving.
+  accepting only once the new one reports it is serving, then moves its open
+  connections over (see below), finishes the rest and `run()` returns. If the new
+  binary fails to start, this process keeps serving.
 - `upgrade.exec_with(|env| Command::new(bin).envs(env).exec())` replaces the process
-  **in place**, keeping its PID. In-flight connections finish first; meanwhile new
-  connections wait in the kernel backlog.
+  **in place**, keeping its PID. Open connections are collected and inherited by the new
+  image; meanwhile new connections wait in the kernel backlog.
+
+Open connections are not dropped or drained: with the thread-pool runtime (`run()`),
+every HTTP/1 connection — plain or TLS, including ACME certificates — moves to the new
+process at its next idle point (between two requests, nothing left to send), with its
+TLS session and any input already received. The client keeps its keep-alive connection
+and simply gets its next response from the new binary. A connection busy with a long
+response moves once that response is done. Connections that cannot move — HTTP/2 for
+now, or ones still busy after `upgrade.set_migration_timeout(…)` (default 30 s) — are
+finished by the old process (`spawn_with`) or closed (`exec_with`). The tokio and mio
+runtimes don't move connections yet: they drain theirs as before. An older new binary
+that doesn't take connections simply gets none (spawn) or closes them (exec).
 
 This pairs with an auto-updater such as [rsupd](https://crates.io/crates/rsupd). Its
 `UpdaterBuilder::on_restart` hook hands you the freshly installed binary:
