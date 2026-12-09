@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/KarpelesLab/httpsd/compare/v0.2.1...v0.2.2) - 2026-12-09
+
+### Other
+
+- event-loop probation crash keeps the new process up for 3s
+- a controlled loop checks its commands at least every 200ms
+- a pause cancels the pending accept at once
+- run each health check on its own thread, with a timeout
+- probation on the mio and tokio runtimes, channel watcher unit test
+- spawn-mode probation, rollback and takeover end to end
+- existing spawn-mode upgrade tests hand over without probation
+- upgrade probation and rollback; exec mode cannot roll back
+- probation with automatic rollback for spawn handovers
+- don't hand over a process still taking over from its predecessor
+- HTTP/3 connections busy past the migration timeout, drain bound
+- finish busy HTTP/3 connections past the migration timeout
+- let a handover close every connection it gives up on
+- HTTP/2 handover on mio and tokio, single-runtime builds
+- test that acme-tls/1 connections are never exported
+- move connections on mio and tokio without rt-threadpool
+- notice an exec handover while waiting for a ClientHello
+- join the redirect loop instead of a limiter-keyed drain registry
+- only send HTTP/2 connections to a process that imports them
+- end-to-end tests and docs for HTTP/3 connection handover
+- move HTTP/3 connections across seamless upgrades
+- end-to-end handover of ACME-routed TLS and redirect connections
+- wait for redirect-listener connections during an upgrade
+- end-to-end connection handover on mio and tokio, and across runtimes
+- move open connections across upgrades on the mio and tokio runtimes
+- trigger hooks so event loops wake at once
+- refuse an HTTP/2 handover state without TLS
+- end-to-end tests for HTTP/2 connection handover
+- hand idle HTTP/2 connections over in seamless upgrades
+- credit the connection window for DATA on streams we no longer hold
+- end-to-end tests and docs for connection handover
+- move open HTTP/1 connections to the new process
+- route by generation-tagged CIDs; hooks to forward, export and import connections
+- export/import the HTTP/3 state of a quiescent connection
+- export and import an idle connection's state for seamless upgrades
+- add a versioned TLV container for live-handover state
+- report the new process's exit however the handover noticed it
+- hand listening sockets to a new process for seamless upgrades
+- require purecrypto 0.10.9 and compcol 0.8.3
+
 ## [0.2.1](https://github.com/KarpelesLab/httpsd/compare/v0.2.0...v0.2.1) - 2026-11-13
 
 ### Other
