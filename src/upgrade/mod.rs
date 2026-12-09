@@ -188,6 +188,11 @@ struct State {
     /// thread that receives connections once READY is sent.
     prev_rest: Option<(FrameReader, VecDeque<OwnedFd>)>,
     ready_sent: bool,
+    /// Spawn mode, new process: the old process finished handing over (DONE,
+    /// or its channel closed). Until then this process must not be handed
+    /// over in turn — the old one still relies on it (e.g. to forward HTTP/3
+    /// datagrams).
+    prev_finished: bool,
     /// Sockets of this process's running servers, by run id.
     listeners: Vec<(u64, Listener)>,
     /// Running servers and their shutdown handles.
@@ -413,6 +418,10 @@ impl Upgrade {
     /// If `launch` fails, the new process exits, or it does not report ready
     /// within the [ready timeout](Self::set_ready_timeout), it is killed, an
     /// error is returned, and this process keeps serving as if nothing happened.
+    ///
+    /// Also fails, without starting anything, while this process is itself
+    /// still taking over from a previous spawn handover (the old process has
+    /// not finished handing over its connections): retry later.
     pub fn spawn_with<F, E>(&self, launch: F) -> Result<()>
     where
         F: FnOnce(Vec<(String, String)>) -> std::result::Result<Child, E>,
@@ -422,6 +431,9 @@ impl Upgrade {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return Err(bad("an upgrade is already in progress"));
+            }
+            if prev_pending(&st) {
+                return Err(bad(PREV_PENDING));
             }
             st.phase = Phase::Spawning;
             (
@@ -597,6 +609,9 @@ impl Upgrade {
     /// stopped they keep serving; if `exec` itself fails, the servers have
     /// stopped (the collected connections are closed) and their `run*` calls
     /// return the error.
+    ///
+    /// Like [`spawn_with`](Self::spawn_with), refuses to start while a
+    /// previous spawn handover into this process is still finishing.
     pub fn exec_with<F, E>(&self, exec: F) -> Error
     where
         F: FnOnce(Vec<(String, String)>) -> E,
@@ -606,6 +621,9 @@ impl Upgrade {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return bad("an upgrade is already in progress");
+            }
+            if prev_pending(&st) {
+                return bad(PREV_PENDING);
             }
             match snapshot(&st) {
                 Ok(s) => {
@@ -859,7 +877,10 @@ impl Upgrade {
                     .name("httpsd-upgrade-recv".into())
                     .spawn(move || upgrade.receive_conns(sock, reader, fds))?;
             }
-            Err(e) => eprintln!("httpsd: upgrade: cannot receive connections: {e}"),
+            Err(e) => {
+                self.lock().prev_finished = true;
+                eprintln!("httpsd: upgrade: cannot receive connections: {e}");
+            }
         }
         Ok(())
     }
@@ -902,6 +923,7 @@ impl Upgrade {
         })();
         wire::wipe(&mut buf);
         quic::prev_done(self);
+        self.lock().prev_finished = true;
         if let Err(e) = result {
             eprintln!("httpsd: upgrade: receiving connections: {e}");
         }
@@ -988,6 +1010,16 @@ impl Conn {
             state: self.state,
         }
     }
+}
+
+const PREV_PENDING: &str =
+    "the previous upgrade is still finishing (the old process still owns connections); retry later";
+
+/// Whether this process took over from a spawn handover that the old process
+/// has not finished yet. Handing this process over meanwhile would strand the
+/// old one (its forwarded HTTP/3 datagrams would have nowhere to go).
+fn prev_pending(st: &State) -> bool {
+    st.ready_sent && st.prev.is_some() && !st.prev_finished
 }
 
 /// A server run registered with an [`Upgrade`]. Ends the run on drop.
@@ -1483,6 +1515,37 @@ impl ConnPort {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refuses_to_hand_over_while_the_previous_handover_is_finishing() {
+        let u = Upgrade::new();
+        {
+            let mut st = u.lock();
+            st.ready_sent = true;
+            st.prev = Some(UnixStream::pair().unwrap().0);
+        }
+        let mut launched = false;
+        let err = u
+            .spawn_with(|_| {
+                launched = true;
+                Err::<Child, _>(std::io::Error::other("not launched"))
+            })
+            .unwrap_err();
+        assert!(!launched);
+        assert!(err.to_string().contains("still finishing"), "{err}");
+        assert!(
+            u.exec_with(|_| std::io::Error::other("not run"))
+                .to_string()
+                .contains("still finishing")
+        );
+        // Once the old process is done, a new handover may start.
+        u.lock().prev_finished = true;
+        let err = u
+            .spawn_with(|_| Err::<Child, _>(std::io::Error::other("not launched")))
+            .unwrap_err();
+        assert!(err.to_string().contains("not launched"), "{err}");
+        assert_eq!(u.lock().phase, Phase::Serving);
+    }
+
     use super::*;
     use std::io::Write;
     use std::os::fd::IntoRawFd;
