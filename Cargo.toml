@@ -96,7 +96,7 @@ libc = { version = "0.2.191", optional = true }
 
 [dev-dependencies]
 purecrypto = "0.10.9"
-compcol = { version = "0.8.3", default-features = false, features = ["std", "gzip"] }
+compcol = { version = "0.8.3", default-features = false, features = ["std", "gzip", "hpack"] }
 
 [package.metadata.docs.rs]
 all-features = true
