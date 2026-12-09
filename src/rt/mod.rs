@@ -41,7 +41,7 @@ pub use shutdown::Shutdown;
 #[cfg(feature = "rt-mio")]
 mod mio;
 #[cfg(feature = "h3")]
-mod quic;
+pub(crate) mod quic;
 #[cfg(feature = "rt-threadpool")]
 mod threadpool;
 #[cfg(feature = "rt-tokio")]
@@ -520,7 +520,8 @@ impl Server {
         let shutdown = self.shutdown.clone().unwrap_or_default();
         let run = self.begin_run(&shutdown);
         let socket = run.udp(&self.addrs)?;
-        let result = quic::run(socket, cfg, certs, self.ready_tx, shutdown);
+        let control = run.quic_control(&socket, &shutdown)?;
+        let result = quic::run_with(socket, cfg, certs, self.ready_tx, shutdown, control);
         run.finish(result)
     }
 
@@ -668,6 +669,25 @@ impl Run {
             return guard.udp_socket(crate::upgrade::Role::Quic, addrs);
         }
         Ok(std::net::UdpSocket::bind(addrs)?)
+    }
+
+    /// With an upgrade handle: the control channel of the HTTP/3 loop about
+    /// to run on `socket`, registered so its connections move across
+    /// upgrades (`shutdown` stops it once they have).
+    #[cfg(feature = "h3")]
+    #[cfg_attr(not(all(unix, feature = "upgrade")), allow(unused_variables))]
+    fn quic_control(
+        &self,
+        socket: &std::net::UdpSocket,
+        shutdown: &Shutdown,
+    ) -> Result<Option<quic::LoopControl>> {
+        #[cfg(all(unix, feature = "upgrade"))]
+        if let Some(guard) = &self.guard {
+            let (handle, control) = quic::control(socket, guard.quic_generation());
+            guard.quic_loop(socket.local_addr()?, handle, shutdown.clone());
+            return Ok(Some(control));
+        }
+        Ok(None)
     }
 
     fn finish(self, result: Result<()>) -> Result<()> {

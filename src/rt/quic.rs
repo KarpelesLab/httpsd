@@ -150,7 +150,6 @@ fn random_generation() -> Generation {
 
 /// This process's generation, picked at random on first use. An event loop
 /// reads it once, when it starts (unless its [`LoopControl`] names another).
-#[cfg_attr(not(test), allow(dead_code))] // wired by the upgrade layer
 pub(crate) fn process_generation() -> Generation {
     let cur = PROCESS_GENERATION.load(Ordering::Acquire);
     if cur != GENERATION_UNSET {
@@ -168,17 +167,10 @@ pub(crate) fn process_generation() -> Generation {
     }
 }
 
-/// Set this process's generation (e.g. one the upgrade layer negotiated).
-/// Only event loops started afterwards use it.
-#[allow(dead_code)] // wired by the upgrade layer
-pub(crate) fn set_process_generation(generation: Generation) {
-    PROCESS_GENERATION.store(u32::from(generation), Ordering::Release);
-}
-
 /// Make sure this process's generation differs from `taken` (the generation
 /// of the process handing over to us), re-rolling it if needed. Returns the
 /// generation in effect. Call before starting the event loops.
-#[cfg_attr(not(test), allow(dead_code))] // wired by the upgrade layer
+#[cfg_attr(not(all(unix, feature = "upgrade")), allow(dead_code))] // used by the upgrade layer
 pub(crate) fn avoid_generation(taken: Generation) -> Generation {
     loop {
         let cur = process_generation();
@@ -350,7 +342,7 @@ pub(crate) fn classify(datagram: &[u8], own: Generation) -> Class {
 
 /// A datagram one process read from the shared socket on behalf of another.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `local` and `generation` are for the upgrade layer
+#[allow(dead_code)] // `local` and `generation` describe it; routing needs neither
 pub(crate) struct Forwarded {
     /// The UDP payload, as received.
     pub(crate) datagram: Vec<u8>,
@@ -385,7 +377,7 @@ pub(crate) struct ConnBlob(Zeroizing<Vec<u8>>);
 
 impl ConnBlob {
     /// Wrap bytes received from another process.
-    #[allow(dead_code)] // wired by the upgrade layer
+    #[cfg_attr(not(all(unix, feature = "upgrade")), allow(dead_code))] // used by the upgrade layer
     pub(crate) fn from_vec(bytes: Vec<u8>) -> ConnBlob {
         ConnBlob(Zeroizing::new(bytes))
     }
@@ -417,7 +409,7 @@ enum Command {
 /// blocks on), so they take effect within a loop iteration. Every method
 /// fails with an I/O `BrokenPipe` error once the loop has exited.
 #[derive(Clone)]
-#[allow(dead_code)] // wired by the upgrade layer
+#[cfg_attr(not(all(unix, feature = "upgrade")), allow(dead_code))] // used by the upgrade layer
 pub(crate) struct LoopHandle {
     tx: Sender<Command>,
     /// The loop's socket (a clone) and the address that reaches it.
@@ -437,7 +429,7 @@ pub(crate) struct LoopControl {
 
 /// Create the control channel for an event loop that will run on `socket`
 /// and tag its CIDs with `generation`.
-#[cfg_attr(not(test), allow(dead_code))] // wired by the upgrade layer
+#[cfg_attr(not(all(unix, feature = "upgrade")), allow(dead_code))] // used by the upgrade layer
 pub(crate) fn control(socket: &UdpSocket, generation: Generation) -> (LoopHandle, LoopControl) {
     let (tx, rx) = mpsc::channel();
     let wake = socket.try_clone().ok().and_then(|s| {
@@ -470,7 +462,7 @@ pub(crate) fn control(socket: &UdpSocket, generation: Generation) -> (LoopHandle
     )
 }
 
-#[allow(dead_code)] // wired by the upgrade layer
+#[cfg_attr(not(all(unix, feature = "upgrade")), allow(dead_code))] // used by the upgrade layer
 impl LoopHandle {
     fn send(&self, cmd: Command) -> Result<()> {
         self.tx
@@ -1090,6 +1082,9 @@ impl Loop {
             }
             Command::Import(blob, reply) => {
                 let result = self.import(blob.as_bytes());
+                if let Err(e) = &result {
+                    eprintln!("httpsd: h3: importing a connection failed: {e}");
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
@@ -1402,18 +1397,8 @@ impl Loop {
     }
 }
 
-/// Bind a UDP socket and serve HTTP/3 until a fatal socket error.
-pub(crate) fn run(
-    socket: UdpSocket,
-    cfg: SessionConfig,
-    certs: CertSource,
-    ready: Option<Sender<()>>,
-    shutdown: Shutdown,
-) -> Result<()> {
-    run_with(socket, cfg, certs, ready, shutdown, None)
-}
-
-/// [`run`], steerable through the [`LoopHandle`] paired with `control` (see
+/// Serve HTTP/3 on `socket` until `shutdown` or a fatal socket error;
+/// steerable through the [`LoopHandle`] paired with `control`, if any (see
 /// [`control`]). The loop tags its CIDs with the control's generation, or
 /// [`process_generation`] without one.
 pub(crate) fn run_with(

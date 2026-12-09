@@ -98,6 +98,7 @@
     allow(dead_code)
 )]
 
+mod quic;
 mod sys;
 pub(crate) mod wire;
 
@@ -185,6 +186,8 @@ struct State {
     ports: Vec<PortEntry>,
     /// New process: received connections waiting for their server.
     pending_conns: Vec<Conn>,
+    /// HTTP/3 connections (see `quic.rs`).
+    quic: quic::QuicState,
 }
 
 /// A socket being handed over (or kept ready to be).
@@ -375,7 +378,7 @@ impl Upgrade {
         F: FnOnce(Vec<(String, String)>) -> std::result::Result<Child, E>,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (snapshot, timeout, migration_timeout) = {
+        let (snapshot, timeout, migration_timeout, quic_generation) = {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return Err(bad("an upgrade is already in progress"));
@@ -385,6 +388,7 @@ impl Upgrade {
                 snapshot(&st),
                 st.ready_timeout.unwrap_or(DEFAULT_READY_TIMEOUT),
                 st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
+                quic::own_generation(&st),
             )
         };
         let result = (|| {
@@ -395,18 +399,18 @@ impl Upgrade {
             let mut child = launch(env)
                 .map_err(|e| Error::Upgrade(format!("starting the new process: {}", e.into())))?;
             drop(theirs);
-            match hand_over_and_wait(&ours, &snapshot, &mut child, timeout) {
-                Ok(takes_conns) => {
+            match hand_over_and_wait(&ours, &snapshot, quic_generation, &mut child, timeout) {
+                Ok(peer) => {
                     eprintln!(
                         "httpsd: upgrade: handed over to process {}, {}",
                         child.id(),
-                        if takes_conns {
+                        if peer.takes_conns {
                             "moving connections"
                         } else {
                             "draining"
                         }
                     );
-                    Ok((ours, takes_conns))
+                    Ok((ours, peer))
                 }
                 Err(e) => {
                     // A send failure usually means the new process died; say so.
@@ -429,8 +433,14 @@ impl Upgrade {
         })();
         let mut st = self.lock();
         let result = match result {
-            Ok((ours, takes_conns)) => {
-                let channel = if takes_conns {
+            Ok((ours, peer)) => {
+                // The new process forwards our HTTP/3 datagrams over a clone
+                // of the channel and takes our HTTP/3 connections.
+                let quic_reader = (peer.takes_conns && peer.takes_quic)
+                    .then(|| ours.try_clone().ok())
+                    .flatten()
+                    .map(|sock| (sock, peer.rest));
+                let channel = if peer.takes_conns {
                     // Keep the channel: connections go over it as they become
                     // idle, until every server has stopped (or the deadline).
                     let deadline = Instant::now() + migration_timeout;
@@ -451,10 +461,17 @@ impl Upgrade {
                     None
                 };
                 st.phase = Phase::HandedOver;
-                for (_, s) in &st.runs {
-                    s.trigger();
+                for (id, s) in &st.runs {
+                    // HTTP/3 loops moving their connections stop once done.
+                    if quic_reader.is_none() || !quic::is_quic_run(&st, *id) {
+                        s.trigger();
+                    }
                 }
                 if let Some((channel, deadline)) = channel {
+                    if quic_reader.is_some() {
+                        let out = quic::Out::Spawn(Arc::clone(&channel));
+                        quic::start_handover(self, &mut st, out, deadline, quic_reader);
+                    }
                     let upgrade = self.clone();
                     std::thread::spawn(move || upgrade.finish_spawn(channel, deadline));
                 }
@@ -471,19 +488,25 @@ impl Upgrade {
 
     /// Spawn mode, after the new process took over: once every server has
     /// stopped (all connections handed over or finished) or the migration
-    /// deadline passed, tell the new process nothing more follows.
+    /// deadline passed, tell the new process nothing more follows. HTTP/3
+    /// loops are always waited for: their connections depend on the channel
+    /// (they stop by the deadline themselves).
     fn finish_spawn(&self, channel: Arc<Mutex<Option<UnixStream>>>, deadline: Instant) {
         let mut st = self.lock();
-        while !st.runs.is_empty() {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                break;
+        while !st.runs.is_empty() || st.quic.busy > 0 {
+            st = match deadline.checked_duration_since(Instant::now()) {
+                Some(left) => {
+                    self.inner
+                        .cond
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None if st.quic.busy > 0 => {
+                    self.inner.cond.wait(st).unwrap_or_else(|e| e.into_inner())
+                }
+                None => break,
             };
-            st = self
-                .inner
-                .cond
-                .wait_timeout(st, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
         }
         if matches!(&st.migrate, Some(Migrate { target: Target::Spawn(c), .. }) if Arc::ptr_eq(c, &channel))
         {
@@ -495,6 +518,7 @@ impl Upgrade {
         if let Some(sock) = lock_ignoring_poison(&channel).take() {
             let _ = send_frame(&sock, kind::DONE, &[], &[]);
         }
+        quic::end_spawn(&mut self.lock());
     }
 
     /// [`spawn_with`](Self::spawn_with) running `program` with this process's
@@ -531,39 +555,54 @@ impl Upgrade {
         F: FnOnce(Vec<(String, String)>) -> E,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let snapshot = {
+        let (snapshot, quic_generation) = {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return bad("an upgrade is already in progress");
             }
             match snapshot(&st) {
                 Ok(s) => {
+                    let deadline =
+                        Instant::now() + st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT);
                     st.phase = Phase::Exec;
                     st.migrate = Some(Migrate {
-                        deadline: Instant::now()
-                            + st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
+                        deadline,
                         target: Target::Exec,
                     });
                     self.inner.migrating.store(true, Ordering::SeqCst);
-                    for (_, s) in &st.runs {
-                        s.trigger();
+                    for (id, s) in &st.runs {
+                        // HTTP/3 loops stop once their connections moved.
+                        if !quic::is_quic_run(&st, *id) {
+                            s.trigger();
+                        }
                     }
-                    s
+                    let quic_generation = quic::own_generation(&st);
+                    quic::start_handover(self, &mut st, quic::Out::Exec, deadline, None);
+                    (s, quic_generation)
                 }
                 Err(e) => return e,
             }
         };
         // Wait for every server to hand over its connections and stop.
-        let conns = {
+        let (conns, quic_conns) = {
             let mut st = self.lock();
-            while !st.runs.is_empty() {
+            while !st.runs.is_empty() || st.quic.busy > 0 {
                 st = self.inner.cond.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.migrate = None;
             self.inner.migrating.store(false, Ordering::SeqCst);
-            std::mem::take(&mut st.exec_conns)
+            (
+                std::mem::take(&mut st.exec_conns),
+                std::mem::take(&mut st.quic.exec_blobs),
+            )
         };
-        let err = match write_state_file(&snapshot, &conns) {
+        let state = ExecState {
+            listeners: &snapshot,
+            conns: &conns,
+            quic_generation,
+            quic_conns: &quic_conns,
+        };
+        let err = match write_state_file(&state) {
             Ok(file) => {
                 let mut inheritable: Vec<RawFd> = snapshot
                     .iter()
@@ -588,6 +627,7 @@ impl Upgrade {
             Err(e) => e,
         };
         drop(conns);
+        drop(quic_conns);
         let mut st = self.lock();
         st.phase = Phase::ExecFailed;
         self.inner.cond.notify_all();
@@ -620,6 +660,7 @@ impl Upgrade {
         let mut buf = vec![0u8; 64 * 1024];
         let mut received = Vec::new();
         let mut hello = None;
+        let mut quic_generation = None;
         'recv: loop {
             let mut got = Vec::new();
             let n = sys::recv_with_fds(&sock, &mut buf, &mut got)?;
@@ -634,7 +675,7 @@ impl Upgrade {
                     if frame.kind != kind::HELLO {
                         return Err(bad("handover stream does not start with HELLO"));
                     }
-                    hello = Some(wire::parse_hello(&frame.payload)?.1);
+                    hello = Some(wire::parse_hello(&frame.payload)?.version);
                     continue;
                 }
                 match frame.kind {
@@ -642,6 +683,9 @@ impl Upgrade {
                         if let Some(l) = accept_listener(&frame.payload, frame_fds) {
                             received.push(l);
                         }
+                    }
+                    kind::QUIC_GENERATION => {
+                        quic_generation = wire::parse_quic_generation(&frame.payload).ok();
                     }
                     kind::LISTENERS_END => break 'recv,
                     _ => {} // unknown kind: skip, closing its descriptors
@@ -657,6 +701,9 @@ impl Upgrade {
         st.inherited = received;
         st.prev = Some(sock);
         st.prev_rest = Some((reader, fds));
+        if let Some(g) = quic_generation {
+            quic::set_prev_generation(&mut st, g, true);
+        }
         Ok(())
     }
 
@@ -673,6 +720,8 @@ impl Upgrade {
         let mut seen = HashSet::new();
         let mut received = Vec::new();
         let mut conns = Vec::new();
+        let mut quic_conns = Vec::new();
+        let mut quic_generation = None;
         let mut hello = None;
         while let Some(frame) = reader.next_frame()? {
             // Adopt this frame's descriptors first so they are closed even if
@@ -688,7 +737,7 @@ impl Upgrade {
                 if frame.kind != kind::HELLO {
                     return Err(bad("handover state does not start with HELLO"));
                 }
-                hello = Some(wire::parse_hello(&frame.payload)?.1);
+                hello = Some(wire::parse_hello(&frame.payload)?.version);
                 continue;
             }
             match frame.kind {
@@ -700,6 +749,16 @@ impl Upgrade {
                 kind::CONN => {
                     if let Some(c) = accept_conn(&frame.payload, frame_fds) {
                         conns.push(c);
+                    }
+                }
+                kind::QUIC_GENERATION => {
+                    quic_generation = wire::parse_quic_generation(&frame.payload).ok();
+                }
+                kind::QUIC_CONN => {
+                    if let Ok(Some((Role::Quic, addr, state))) = wire::parse_conn(&frame.payload) {
+                        let mut copy = SecretBuf::with_capacity(state.len());
+                        copy.extend_from_slice(state);
+                        quic_conns.push(quic::Blob { addr, state: copy });
                     }
                 }
                 kind::DONE => break,
@@ -715,6 +774,10 @@ impl Upgrade {
         st.inherited = received;
         // Each waits for the server that claims its listener.
         st.pending_conns = conns;
+        st.quic.pending = quic_conns;
+        if let Some(g) = quic_generation {
+            quic::set_prev_generation(&mut st, g, false);
+        }
         prune_pending(&mut st);
         Ok(())
     }
@@ -733,6 +796,10 @@ impl Upgrade {
         // Our HELLO tells the old process we take connections.
         send_frame(sock, kind::READY, &[], &wire::hello())?;
         let receiver = sock.try_clone();
+        let sock = sock.try_clone();
+        if let Ok(sock) = &sock {
+            quic::start_forwarding(&mut st, sock);
+        }
         let (reader, fds) = st.prev_rest.take().unwrap_or_default();
         drop(st);
         match receiver {
@@ -761,6 +828,13 @@ impl Upgrade {
                                 self.route(c);
                             }
                         }
+                        kind::QUIC_CONN => {
+                            if let Ok(Some((Role::Quic, addr, state))) =
+                                wire::parse_conn(&frame.payload)
+                            {
+                                quic::route(self, addr, state);
+                            }
+                        }
                         kind::DONE => return Ok(()),
                         _ => {}
                     }
@@ -777,6 +851,7 @@ impl Upgrade {
             }
         })();
         wire::wipe(&mut buf);
+        quic::prev_done(self);
         if let Err(e) = result {
             eprintln!("httpsd: upgrade: receiving connections: {e}");
         }
@@ -963,6 +1038,7 @@ impl Drop for RunGuard {
         st.runs.retain(|(id, _)| *id != self.id);
         st.listeners.retain(|(id, _)| *id != self.id);
         st.ports.retain(|p| p.run != self.id);
+        quic::end_run(&mut st, self.id);
         prune_pending(&mut st);
         self.upgrade.inner.cond.notify_all();
     }
@@ -1092,6 +1168,7 @@ fn prune_pending(st: &mut State) {
                 || st.inherited.iter().any(|l| c.matches(l))
         })
         .collect();
+    quic::prune(st);
 }
 
 fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1197,15 +1274,29 @@ fn wait_exit(child: &mut Child, grace: Duration) -> Option<std::process::ExitSta
     }
 }
 
-/// Spawn mode, after the new process started: send it the sockets and wait for
-/// READY. Returns whether the new process takes connections.
+/// What the new process announced in its READY.
+struct NewProcess {
+    /// It takes connections (`CONN` frames).
+    takes_conns: bool,
+    /// It forwards our HTTP/3 datagrams and takes HTTP/3 connections.
+    takes_quic: bool,
+    /// What was read past READY (forwarded datagrams may follow at once).
+    rest: FrameReader,
+}
+
+/// Spawn mode, after the new process started: send it the sockets (and our
+/// HTTP/3 generation, if any) and wait for READY.
 fn hand_over_and_wait(
     sock: &UnixStream,
     listeners: &[Listener],
+    quic_generation: Option<u16>,
     child: &mut Child,
     timeout: Duration,
-) -> Result<bool> {
+) -> Result<NewProcess> {
     send_frame(sock, kind::HELLO, &[], &wire::hello())?;
+    if let Some(g) = quic_generation {
+        send_frame(sock, kind::QUIC_GENERATION, &[], &wire::quic_generation(g))?;
+    }
     for l in listeners {
         send_frame(
             sock,
@@ -1229,10 +1320,15 @@ fn hand_over_and_wait(
                 while let Some(frame) = reader.next_frame()? {
                     if frame.kind == kind::READY {
                         // An older new process sends an empty READY.
-                        let takes_conns = wire::parse_hello(&frame.payload)
-                            .is_ok_and(|(proto, _)| proto >= wire::PROTO_CONNS);
+                        let hello = wire::parse_hello(&frame.payload).ok();
                         sock.set_read_timeout(None)?;
-                        return Ok(takes_conns);
+                        return Ok(NewProcess {
+                            takes_conns: hello
+                                .as_ref()
+                                .is_some_and(|h| h.proto >= wire::PROTO_CONNS),
+                            takes_quic: hello.is_some_and(|h| h.features & wire::FEATURE_QUIC != 0),
+                            rest: reader,
+                        });
                     }
                 }
             }
@@ -1254,12 +1350,28 @@ fn hand_over_and_wait(
     }
 }
 
+/// What exec mode hands to the new image.
+struct ExecState<'a> {
+    listeners: &'a [Listener],
+    conns: &'a [Conn],
+    quic_generation: Option<u16>,
+    quic_conns: &'a [quic::Blob],
+}
+
 /// Exec mode: write the handover stream (descriptor numbers inline) to an
 /// anonymous file, rewound for the new process to read.
-fn write_state_file(listeners: &[Listener], conns: &[Conn]) -> Result<File> {
+fn write_state_file(state: &ExecState<'_>) -> Result<File> {
     use std::io::Write;
     let mut out = wire::encode_frame(kind::HELLO, &[], &wire::hello());
-    for l in listeners {
+    if let Some(g) = state.quic_generation {
+        wire::put_frame(
+            &mut out,
+            kind::QUIC_GENERATION,
+            &[],
+            &wire::quic_generation(g),
+        );
+    }
+    for l in state.listeners {
         out.extend(wire::encode_frame(
             kind::LISTENER,
             &[l.fd.as_raw_fd()],
@@ -1271,9 +1383,12 @@ fn write_state_file(listeners: &[Listener], conns: &[Conn]) -> Result<File> {
     file.write_all(&out)?;
     // Connection frames carry TLS secrets: write each from its own wiped
     // buffer rather than growing one big copy.
-    for c in conns {
+    for c in state.conns {
         let frame = wire::encode_conn_frame(c.fd.as_raw_fd(), c.role, c.addr, &c.state);
         file.write_all(&frame)?;
+    }
+    for c in state.quic_conns {
+        file.write_all(&wire::encode_quic_conn_frame(c.addr, &c.state))?;
     }
     file.write_all(&wire::encode_frame(kind::DONE, &[], &[]))?;
     file.rewind()?;
@@ -1323,7 +1438,13 @@ mod tests {
                 s
             },
         }];
-        let file = write_state_file(&[], &conns).unwrap();
+        let file = write_state_file(&ExecState {
+            listeners: &[],
+            conns: &conns,
+            quic_generation: None,
+            quic_conns: &[],
+        })
+        .unwrap();
         // Hand the descriptor over the way exec would: the receiver adopts
         // the number written in the file, so give up our ownership of it.
         for c in conns {

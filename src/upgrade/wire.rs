@@ -30,9 +30,17 @@ pub(crate) const MAGIC: &[u8; 8] = b"HTTPSDUP";
 /// * `0x0101` — adds [`CONN`](kind::CONN) frames (live connections) and the
 ///   `READY` payload (the new process's `HELLO`, so the old one knows it may
 ///   send connections).
-pub(crate) const PROTO_VERSION: u16 = 0x0101;
+/// * `0x0102` — adds the `HELLO` feature flags ([`FEATURE_QUIC`]) and the
+///   HTTP/3 frames: [`QUIC_GENERATION`](kind::QUIC_GENERATION),
+///   [`QUIC_DGRAM`](kind::QUIC_DGRAM) and [`QUIC_CONN`](kind::QUIC_CONN).
+pub(crate) const PROTO_VERSION: u16 = 0x0102;
 /// The first protocol version whose receivers take [`CONN`](kind::CONN) frames.
 pub(crate) const PROTO_CONNS: u16 = 0x0101;
+/// `HELLO` feature flag: the sender moves HTTP/3 (QUIC) connections — as the
+/// new process (in `READY`), it forwards the old process's datagrams and
+/// imports its connections; as the old one, it sends its generation. Only
+/// set by builds with HTTP/3.
+pub(crate) const FEATURE_QUIC: u32 = 1;
 /// Upper bound on a frame's size, so a corrupt length can't trigger a huge
 /// allocation.
 pub(crate) const MAX_FRAME: usize = 16 << 20;
@@ -58,6 +66,22 @@ pub(crate) mod kind {
     /// [`parse_conn`](super::parse_conn)). A receiver that skips it closes the socket,
     /// which is the safe fallback: the client sees an idle connection close.
     pub(crate) const CONN: u8 = 6;
+    /// old → new (since 0x0102), before `LISTENERS_END`: the connection-ID
+    /// generation (`u16`) of the old process's HTTP/3 loops, which the new
+    /// process must not reuse; datagrams addressed to it belong to the old
+    /// process.
+    pub(crate) const QUIC_GENERATION: u8 = 7;
+    /// new → old (since 0x0102, spawn mode, after `READY`): a datagram the
+    /// new process read on a shared HTTP/3 socket for one of the old
+    /// process's connections (see [`quic_dgram`](super::quic_dgram)).
+    #[cfg_attr(not(feature = "h3"), allow(dead_code))]
+    pub(crate) const QUIC_DGRAM: u8 = 8;
+    /// old → new (since 0x0102): one exported HTTP/3 connection, no
+    /// descriptor (the UDP socket is the listener's). Same payload layout as
+    /// [`CONN`]: role (`Quic`), listener address, the connection's state.
+    /// It carries traffic secrets. A receiver that skips it loses the
+    /// connection (the client times out and reconnects).
+    pub(crate) const QUIC_CONN: u8 = 9;
 }
 
 /// A byte buffer that may hold connection secrets (an exported TLS state):
@@ -167,21 +191,41 @@ pub(crate) fn put_frame(out: &mut Vec<u8>, kind: u8, fds: &[i32], payload: &[u8]
 /// A `CONN` frame, serialized into a wiped-on-drop buffer: it carries the
 /// connection's TLS state.
 pub(crate) fn encode_conn_frame(fd: i32, role: Role, addr: SocketAddr, state: &[u8]) -> SecretBuf {
+    encode_state_frame(kind::CONN, &[fd], role, addr, state)
+}
+
+/// A `QUIC_CONN` frame (no descriptor), serialized into a wiped-on-drop
+/// buffer: it carries the connection's traffic secrets.
+pub(crate) fn encode_quic_conn_frame(addr: SocketAddr, state: &[u8]) -> SecretBuf {
+    encode_state_frame(kind::QUIC_CONN, &[], Role::Quic, addr, state)
+}
+
+/// A frame with a `CONN`-layout payload (see [`parse_conn`]).
+fn encode_state_frame(
+    kind: u8,
+    fds: &[i32],
+    role: Role,
+    addr: SocketAddr,
+    state: &[u8],
+) -> SecretBuf {
     // Same leading fields as a `LISTENER` payload.
     let head = listener(role, addr);
     let payload_len = head.len() + 4 + state.len();
-    let mut out = SecretBuf::with_capacity(4 + 2 + 4 + payload_len);
-    out.extend_from_slice(&((2 + 4 + payload_len) as u32).to_be_bytes());
-    out.push(kind::CONN);
-    out.push(1);
-    out.extend_from_slice(&fd.to_be_bytes());
+    let body_len = 2 + 4 * fds.len() + payload_len;
+    let mut out = SecretBuf::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.push(kind);
+    out.push(fds.len() as u8);
+    for fd in fds {
+        out.extend_from_slice(&fd.to_be_bytes());
+    }
     out.extend_from_slice(&head);
     out.extend_from_slice(&(state.len() as u32).to_be_bytes());
     out.extend_from_slice(state);
     out
 }
 
-/// Parse a `CONN` payload: role, the address of the listener the connection
+/// Parse a `CONN` (or `QUIC_CONN`) payload: role, the address of the listener the connection
 /// was accepted on, and its session state (opaque here; see
 /// `Session::export_state`). `Ok(None)` for a role this build doesn't know.
 ///
@@ -260,17 +304,37 @@ impl FrameReader {
     }
 }
 
-/// `HELLO` payload: magic, protocol version, sender's httpsd version.
+/// The `HELLO` feature flags of this build.
+pub(crate) const fn features() -> u32 {
+    if cfg!(feature = "h3") {
+        FEATURE_QUIC
+    } else {
+        0
+    }
+}
+
+/// `HELLO` payload: magic, protocol version, sender's httpsd version, and
+/// (since 0x0102) its feature flags.
 pub(crate) fn hello() -> Vec<u8> {
     let mut p = MAGIC.to_vec();
     p.extend_from_slice(&PROTO_VERSION.to_be_bytes());
     put_str(&mut p, env!("CARGO_PKG_VERSION"));
+    p.extend_from_slice(&features().to_be_bytes());
     p
 }
 
-/// Parse a `HELLO` payload; returns the peer's protocol and httpsd versions.
-/// Fails if the magic is wrong or the protocol major differs from ours.
-pub(crate) fn parse_hello(p: &[u8]) -> Result<(u16, String)> {
+/// A parsed `HELLO` payload.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Hello {
+    pub(crate) proto: u16,
+    pub(crate) version: String,
+    /// Feature flags (`0` from senders older than 0x0102).
+    pub(crate) features: u32,
+}
+
+/// Parse a `HELLO` payload. Fails if the magic is wrong or the protocol
+/// major differs from ours.
+pub(crate) fn parse_hello(p: &[u8]) -> Result<Hello> {
     let mut c = Cursor(p);
     if c.take(MAGIC.len())? != MAGIC {
         return Err(bad("not an httpsd handover stream"));
@@ -280,7 +344,45 @@ pub(crate) fn parse_hello(p: &[u8]) -> Result<(u16, String)> {
         return Err(bad("incompatible handover protocol version"));
     }
     let version = c.str()?;
-    Ok((proto, version))
+    let features = if c.0.len() >= 4 { c.u32()? } else { 0 };
+    Ok(Hello {
+        proto,
+        version,
+        features,
+    })
+}
+
+/// `QUIC_GENERATION` payload.
+pub(crate) fn quic_generation(generation: u16) -> [u8; 2] {
+    generation.to_be_bytes()
+}
+
+/// Parse a `QUIC_GENERATION` payload.
+pub(crate) fn parse_quic_generation(p: &[u8]) -> Result<u16> {
+    Cursor(p).u16()
+}
+
+/// A `QUIC_DGRAM` frame:
+///
+/// ```text
+/// listener address str ‖ peer address str ‖ datagram (rest of the payload)
+/// ```
+#[cfg_attr(not(feature = "h3"), allow(dead_code))]
+pub(crate) fn quic_dgram(listener: SocketAddr, peer: SocketAddr, datagram: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(64 + datagram.len());
+    put_str(&mut p, &listener.to_string());
+    put_str(&mut p, &peer.to_string());
+    p.extend_from_slice(datagram);
+    encode_frame(kind::QUIC_DGRAM, &[], &p)
+}
+
+/// Parse a `QUIC_DGRAM` payload: listener address, peer address, datagram.
+#[cfg_attr(not(feature = "h3"), allow(dead_code))]
+pub(crate) fn parse_quic_dgram(p: &[u8]) -> Result<(SocketAddr, SocketAddr, &[u8])> {
+    let mut c = Cursor(p);
+    let listener = c.str()?.parse().map_err(|_| bad("bad listener address"))?;
+    let peer = c.str()?.parse().map_err(|_| bad("bad peer address"))?;
+    Ok((listener, peer, c.0))
 }
 
 /// `LISTENER` payload: role and local address.
@@ -368,9 +470,10 @@ mod tests {
             assert!(!r.has_partial());
             assert_eq!(frames.len(), 3, "split at {split}");
             assert_eq!(frames[0].kind, kind::HELLO);
-            let (proto, ver) = parse_hello(&frames[0].payload).unwrap();
-            assert_eq!(proto, PROTO_VERSION);
-            assert_eq!(ver, env!("CARGO_PKG_VERSION"));
+            let h = parse_hello(&frames[0].payload).unwrap();
+            assert_eq!(h.proto, PROTO_VERSION);
+            assert_eq!(h.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(h.features, features());
             assert_eq!(frames[1].fds, vec![7]);
             assert_eq!(
                 parse_listener(&frames[1].payload).unwrap(),
@@ -401,8 +504,43 @@ mod tests {
         // Same major, newer minor, extra trailing field: accepted.
         let mut p = MAGIC.to_vec();
         p.extend_from_slice(&0x01ffu16.to_be_bytes());
-        p.extend_from_slice(&[0, 1, b'9', 0xAA, 0xBB]);
-        assert_eq!(parse_hello(&p).unwrap(), (0x01ff, "9".to_owned()));
+        p.extend_from_slice(&[0, 1, b'9', 0, 0, 0, 3, 0xAA, 0xBB]);
+        let h = parse_hello(&p).unwrap();
+        assert_eq!((h.proto, h.version.as_str(), h.features), (0x01ff, "9", 3));
+        // An 0x0101 sender has no feature flags.
+        let mut p = MAGIC.to_vec();
+        p.extend_from_slice(&0x0101u16.to_be_bytes());
+        p.extend_from_slice(&[0, 1, b'8']);
+        assert_eq!(parse_hello(&p).unwrap().features, 0);
+    }
+
+    #[test]
+    fn quic_frames_roundtrip() {
+        let l: SocketAddr = "[::]:443".parse().unwrap();
+        let peer: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        let mut r = FrameReader::default();
+        r.feed(&quic_dgram(l, peer, b"\x40datagram"));
+        r.feed(&encode_quic_conn_frame(l, b"blob"));
+        r.feed(&encode_frame(
+            kind::QUIC_GENERATION,
+            &[],
+            &quic_generation(0xbeef),
+        ));
+        let f = r.next_frame().unwrap().unwrap();
+        assert_eq!(f.kind, kind::QUIC_DGRAM);
+        assert_eq!(
+            parse_quic_dgram(&f.payload).unwrap(),
+            (l, peer, &b"\x40datagram"[..])
+        );
+        let f = r.next_frame().unwrap().unwrap();
+        assert_eq!((f.kind, f.fds.len()), (kind::QUIC_CONN, 0));
+        assert_eq!(
+            parse_conn(&f.payload).unwrap(),
+            Some((Role::Quic, l, &b"blob"[..]))
+        );
+        let f = r.next_frame().unwrap().unwrap();
+        assert_eq!(parse_quic_generation(&f.payload).unwrap(), 0xbeef);
+        assert!(parse_quic_dgram(b"\x00").is_err());
     }
 
     #[test]
