@@ -187,6 +187,11 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 /// Longest `ABORT` reason kept.
 const MAX_ABORT_REASON: usize = 1024;
 
+/// How long one run of the [health check](Upgrade::set_health_check) may
+/// take before it counts as failed, unless changed with
+/// [`Upgrade::set_health_check_timeout`].
+pub const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A user-supplied health check, run during the probation.
 type HealthCheck = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
 
@@ -237,6 +242,7 @@ struct State {
     probation: Option<Duration>,
     health_check: Option<HealthCheck>,
     health_check_interval: Option<Duration>,
+    health_check_timeout: Option<Duration>,
     /// Spawn mode, old process, from READY until `DONE` (or a rollback): a
     /// clone of the channel a thread reads (the new process's failures, its
     /// forwarded HTTP/3 datagrams); shut down to end that thread.
@@ -448,12 +454,14 @@ impl Upgrade {
     /// Spawn mode: check the new process's health during its
     /// [probation](Self::set_probation): `check` runs every
     /// [interval](Self::set_health_check_interval) and once more at the end
-    /// of the probation, on the thread calling
-    /// [`spawn_with`](Self::spawn_with). A single `Err` (or panic) fails the
-    /// new process: the upgrade is rolled back and `spawn_with` returns an
-    /// error carrying the message. Retry inside `check` if one failure
-    /// should not count; give any I/O it does a timeout of its own (the
-    /// probation waits for it).
+    /// of the probation, each run on a thread of its own. A single `Err` (or
+    /// panic), or a run that takes longer than the
+    /// [timeout](Self::set_health_check_timeout), fails the new process: the
+    /// upgrade is rolled back and `spawn_with` returns an error carrying the
+    /// message. Retry inside `check` if one failure should not count. While
+    /// a check runs, the new process is still watched (a crash is noticed at
+    /// once); a run that times out is abandoned, not interrupted, so give
+    /// any I/O it does a timeout of its own too.
     ///
     /// During the probation new connections to the shared listeners reach
     /// the **new** process, so a check that connects to the public address
@@ -471,6 +479,13 @@ impl Upgrade {
     /// the probation (default [`DEFAULT_HEALTH_CHECK_INTERVAL`]).
     pub fn set_health_check_interval(&self, interval: Duration) {
         self.lock().health_check_interval = Some(interval);
+    }
+
+    /// Set how long one run of the [health check](Self::set_health_check)
+    /// may take before it counts as failed (default
+    /// [`DEFAULT_HEALTH_CHECK_TIMEOUT`]).
+    pub fn set_health_check_timeout(&self, timeout: Duration) {
+        self.lock().health_check_timeout = Some(timeout);
     }
 
     /// Spawn mode, new process: tell the old process this one cannot take
@@ -631,7 +646,7 @@ impl Upgrade {
         child: &mut Child,
     ) -> std::result::Result<(), String> {
         let (failed_tx, failed) = std::sync::mpsc::channel();
-        let (probation, check, interval) = {
+        let (probation, check, interval, check_timeout) = {
             let mut st = self.lock();
             st.phase = Phase::Probation;
             for (_, s) in &st.runs {
@@ -658,43 +673,105 @@ impl Upgrade {
                 st.health_check_interval
                     .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL)
                     .max(Duration::from_millis(1)),
+                st.health_check_timeout
+                    .unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT),
             )
         };
         eprintln!(
             "httpsd: upgrade: process {} is serving; on probation for {probation:?}",
             child.id()
         );
-        let run_check = |check: &HealthCheck| match std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| check()),
-        ) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("the health check failed: {e}")),
-            Err(_) => Err("the health check panicked".to_owned()),
+        // Each run of the health check gets a thread of its own, so a slow or
+        // hung check never stops us from noticing the new process failing.
+        let start_check = |check: &HealthCheck| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let check = Arc::clone(check);
+            let spawned = std::thread::Builder::new()
+                .name("httpsd-upgrade-health".into())
+                .spawn(move || {
+                    // A panic drops `tx`: reported as such below.
+                    let _ = tx.send(check());
+                });
+            spawned
+                .map(|_| (rx, Instant::now()))
+                .map_err(|e| format!("cannot run the health check: {e}"))
         };
         let deadline = Instant::now() + probation;
         let mut next_check = Instant::now() + interval;
+        let mut running: Option<(
+            std::sync::mpsc::Receiver<std::result::Result<(), String>>,
+            Instant,
+        )> = None;
+        // Set once the probation is over and the final check was started.
+        let mut final_check = false;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Err(format!("the new process exited ({status})")),
                 Ok(None) => {}
                 Err(e) => return Err(format!("cannot check on the new process: {e}")),
             }
-            let now = Instant::now();
-            if now >= deadline {
-                // One last check right before committing to the new process.
-                return check.as_ref().map_or(Ok(()), run_check);
+            if let Some((rx, started)) = &running {
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        running = None;
+                        if final_check {
+                            return Ok(());
+                        }
+                        next_check = Instant::now() + interval;
+                    }
+                    Ok(Err(e)) => return Err(format!("the health check failed: {e}")),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err("the health check panicked".to_owned());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if started.elapsed() >= check_timeout {
+                            return Err(format!(
+                                "the health check did not answer within {check_timeout:?}"
+                            ));
+                        }
+                    }
+                }
             }
-            if self.lock().runs.is_empty() {
+            let now = Instant::now();
+            if now >= deadline && !final_check {
+                // One last check right before committing to the new process
+                // (waiting for a run already in progress would not cover the
+                // whole probation).
+                final_check = true;
+                match &check {
+                    Some(check) => {
+                        if running.is_none() {
+                            running = Some(start_check(check)?);
+                        } else {
+                            // Let the current run finish first, then one more.
+                            final_check = false;
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+            if !final_check && self.lock().runs.is_empty() {
                 // Every server stopped meanwhile: nothing left to roll back to.
                 return Ok(());
             }
-            let mut wake = deadline.min(now + READY_POLL);
-            if let Some(check) = &check {
+            let mut wake = now + READY_POLL;
+            if now < deadline {
+                wake = wake.min(deadline);
+            }
+            if let Some(check) = &check
+                && !final_check
+                && now < deadline
+                && running.is_none()
+            {
                 if now >= next_check {
-                    run_check(check)?;
-                    next_check = Instant::now() + interval;
+                    running = Some(start_check(check)?);
+                } else {
+                    wake = wake.min(next_check);
                 }
-                wake = wake.min(next_check);
+            }
+            if running.is_some() {
+                // Poll the running check often enough to react promptly.
+                wake = wake.min(now + Duration::from_millis(20));
             }
             match failed.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(reason) => return Err(reason),

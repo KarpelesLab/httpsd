@@ -502,6 +502,65 @@ fn failing_health_check_rolls_back() {
     old.join().unwrap().unwrap();
 }
 
+/// A health check that hangs counts as failed after its timeout, and does
+/// not keep a crash of the new process from being noticed meanwhile.
+#[test]
+fn hung_health_check_times_out_and_rolls_back() {
+    let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::from_secs(10));
+    upgrade.set_health_check_interval(Duration::from_millis(100));
+    upgrade.set_health_check_timeout(Duration::from_millis(500));
+    let (addr, old) = start_old(&upgrade);
+    let me = format!("gen1:{}", std::process::id());
+    upgrade.set_health_check(|| {
+        std::thread::sleep(Duration::from_secs(3600));
+        Ok::<_, String>(())
+    });
+    let started = Instant::now();
+    let mut pid = 0;
+    let err = upgrade
+        .spawn_with(|env| {
+            let child = new_process("tcp", addr.port(), &[]).envs(env).spawn()?;
+            pid = child.id();
+            Ok::<_, std::io::Error>(child)
+        })
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("did not answer"), "{msg}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!alive(pid), "the new process was not stopped");
+    assert_eq!(get(addr, "/").unwrap(), me);
+
+    // A new process that crashes while a (hung) check runs is noticed at once.
+    upgrade.set_health_check_timeout(Duration::from_secs(60));
+    let started = Instant::now();
+    let err = upgrade
+        .spawn_with(|env| {
+            new_process("tcp", addr.port(), &[(CRASH_MS, "300".into())])
+                .envs(env)
+                .spawn()
+        })
+        .unwrap_err();
+    // Noticed as the exit or as the channel closing, whichever comes first.
+    assert!(err.to_string().contains("exit"), "{err}");
+    assert!(!err.to_string().contains("health check"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(get(addr, "/").unwrap(), me);
+
+    upgrade.set_health_check(|| Ok::<_, String>(()));
+    let mut keep = KeepAlive::connect(addr);
+    upgrade_for_good(&upgrade, addr, &mut keep);
+    old.join().unwrap().unwrap();
+}
+
 /// The new process gives up by itself (`Upgrade::abort`): rolled back, with
 /// its reason.
 #[test]
