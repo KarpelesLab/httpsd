@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::handler::Handler;
 use crate::net::gdns;
 use crate::proto::{Limits, Request, Response, StatusCode};
-use crate::rt::common::serve_blocking;
+use crate::rt::common::{Port, serve_blocking};
 use crate::session::{Session, SessionConfig};
 
 #[cfg(feature = "acme")]
@@ -46,9 +46,35 @@ impl Handler for HttpHandler {
 
 /// Serve one plain-HTTP connection through the same blocking [`Session`] loop
 /// as the main listener (slowloris guard, file and stream bodies, pipelining).
-pub(crate) fn serve(stream: &mut TcpStream, ctx: &Arc<HttpCtx>) -> Result<()> {
+pub(crate) fn serve(stream: &mut TcpStream, ctx: &Arc<HttpCtx>, port: Option<&Port>) -> Result<()> {
+    let mut session = Session::plain(session_config(stream, ctx)?);
+    serve_blocking(stream, &mut session, port)
+}
+
+/// Serve a plain-HTTP connection handed over by the previous process.
+#[cfg(all(unix, feature = "upgrade"))]
+pub(crate) fn serve_adopted(
+    adopted: crate::upgrade::Adopted,
+    ctx: &Arc<HttpCtx>,
+    port: Option<&Port>,
+) -> Result<()> {
+    let mut stream = adopted.stream;
+    let _ = stream.set_nonblocking(false);
+    crate::rt::common::apply_timeouts(&stream);
+    stream.set_nodelay(true).ok();
+    let state = Session::decode_state(&adopted.state)?;
+    if state.tls.is_some() {
+        return Err(crate::error::Error::Upgrade(
+            "a TLS connection was handed over to the plain-HTTP listener".into(),
+        ));
+    }
+    let mut session = Session::import_plain(session_config(&stream, ctx)?, state.engine);
+    crate::rt::common::serve_resumed(&mut stream, &mut session, port)
+}
+
+fn session_config(stream: &TcpStream, ctx: &Arc<HttpCtx>) -> Result<SessionConfig> {
     let local_ip = stream.local_addr()?.ip();
-    let cfg = SessionConfig {
+    Ok(SessionConfig {
         handler: Arc::new(HttpHandler {
             ctx: Arc::clone(ctx),
             local_ip,
@@ -61,9 +87,7 @@ pub(crate) fn serve(stream: &mut TcpStream, ctx: &Arc<HttpCtx>) -> Result<()> {
         compression: ctx.compression,
         // The redirect/ACME listener always parses strictly.
         lenient_h1: false,
-    };
-    let mut session = Session::plain(cfg);
-    serve_blocking(stream, &mut session)
+    })
 }
 
 fn respond(req: &Request, local_ip: std::net::IpAddr, ctx: &HttpCtx) -> Response {

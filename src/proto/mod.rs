@@ -17,6 +17,8 @@ mod status;
 mod stream;
 mod version;
 
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+pub(crate) use conn::H1Idle;
 pub use conn::{H1Conn, Limits, http_date};
 pub use headers::Headers;
 pub use info::ConnInfo;

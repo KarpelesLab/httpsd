@@ -7,20 +7,32 @@
 //! sockets, so no connection attempt is ever refused, and the old process stops
 //! accepting only once the new one is up.
 //!
+//! Open HTTP/1 connections (plain and TLS) move too: the thread-pool runtime
+//! ([`Server::run`](crate::Server::run)) hands each one over at its next quiescent
+//! point — between two requests, with nothing left to send — together with its
+//! TLS session and any input already read, and the new process carries on
+//! serving it. The client notices nothing: its next request on the same
+//! keep-alive connection is answered by the new binary. A connection that is
+//! busy (a long response still streaming) is handed over once that response
+//! is done; one that cannot be handed over (HTTP/2 for now, or still busy at
+//! the [migration timeout](Upgrade::set_migration_timeout)) is finished by the
+//! old process (spawn mode) or closed (exec mode).
+//!
 //! Two ways to start the new process:
 //!
 //! * [`spawn_with`](Upgrade::spawn_with) — **alongside**. The new process gets a
 //!   Unix socket to the old one; the descriptors travel over it. Once the new
-//!   process reports it is serving, the old one stops accepting, finishes its
-//!   in-flight work and its `run*` calls return. If the new process fails to
-//!   start or never reports ready, the old one simply carries on serving: a bad
-//!   binary never takes the service down. The PID changes.
+//!   process reports it is serving, the old one stops accepting, hands over
+//!   its connections as they become idle, finishes the rest and its `run*`
+//!   calls return. If the new process fails to start or never reports ready,
+//!   the old one simply carries on serving: a bad binary never takes the
+//!   service down. The PID changes.
 //! * [`exec_with`](Upgrade::exec_with) — **in place**. The old process stops
 //!   accepting (the sockets stay open, so new connections wait in the kernel
-//!   backlog), finishes its in-flight work, writes the handover state to an
-//!   anonymous file and `exec`s the new binary, which inherits the descriptors.
-//!   The PID is kept (friendly to service managers that track it); there is no
-//!   fallback once `exec` succeeded.
+//!   backlog), collects its connections as they become idle, writes the
+//!   handover state to an anonymous file and `exec`s the new binary, which
+//!   inherits the descriptors. The PID is kept (friendly to service managers
+//!   that track it); there is no fallback once `exec` succeeded.
 //!
 //! On the receiving side the new process calls [`Upgrade::from_env`] early in
 //! `main` and attaches the handle to its servers with
@@ -63,9 +75,14 @@
 //!
 //! Old and new process usually run different httpsd versions, so the handover
 //! stream is versioned and forward compatible: frames of unknown kinds are
-//! skipped. The descriptors travel as `SCM_RIGHTS` over the socket (spawn mode)
-//! or are inherited across `exec` (exec mode); the location of the channel is
-//! passed to the new process in the [`ENV`] environment variable.
+//! skipped (closing their descriptors). The descriptors travel as `SCM_RIGHTS`
+//! over the socket (spawn mode) or are inherited across `exec` (exec mode); the
+//! location of the channel is passed to the new process in the [`ENV`]
+//! environment variable. In spawn mode the old process only sends connections
+//! once the new one has announced (in its ready message) that it takes them.
+//!
+//! A handed-over TLS connection carries its live traffic keys over that
+//! channel; the buffers holding them are wiped after use.
 //!
 //! Unix only.
 
@@ -82,15 +99,16 @@
 )]
 
 mod sys;
-mod wire;
+pub(crate) mod wire;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -98,7 +116,7 @@ use crate::error::{Error, Result};
 use crate::rt::Shutdown;
 
 pub(crate) use wire::Role;
-use wire::{FrameReader, bad, kind};
+use wire::{FrameReader, SecretBuf, bad, kind};
 
 /// The environment variable that tells a new process where its handover state
 /// is: `sock:<fd>` (spawn mode) or `file:<fd>` (exec mode). Consumed (and
@@ -109,10 +127,17 @@ pub const ENV: &str = "HTTPSD_UPGRADE";
 /// unless changed with [`Upgrade::set_ready_timeout`].
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long open connections are given to reach a point where they can be
+/// handed over, unless changed with [`Upgrade::set_migration_timeout`].
+pub const DEFAULT_MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long the new process waits for the old one to send its sockets.
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the new process (to notice it exiting).
 const READY_POLL: Duration = Duration::from_millis(100);
+/// Spawn mode: how long sending one connection to the new process may block
+/// before the handover of connections is abandoned.
+const CONN_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A handle coordinating seamless upgrades for every server of this process.
 /// Cheap to clone; all clones share one state. See the [module docs](self).
@@ -126,6 +151,8 @@ struct Inner {
     state: Mutex<State>,
     /// Signalled whenever a run ends or the phase changes.
     cond: Condvar,
+    /// Fast path for [`ConnPort::status`]: whether `State::migrate` is set.
+    migrating: AtomicBool,
 }
 
 #[derive(Default)]
@@ -138,6 +165,9 @@ struct State {
     inherited: Vec<Listener>,
     /// Spawn mode: our channel to the process we replace (READY goes there).
     prev: Option<UnixStream>,
+    /// Spawn mode: what was read from `prev` past the listeners, for the
+    /// thread that receives connections once READY is sent.
+    prev_rest: Option<(FrameReader, VecDeque<OwnedFd>)>,
     ready_sent: bool,
     /// Sockets of this process's running servers, by run id.
     listeners: Vec<(u64, Listener)>,
@@ -146,6 +176,15 @@ struct State {
     next_run: u64,
     phase: Phase,
     ready_timeout: Option<Duration>,
+    migration_timeout: Option<Duration>,
+    /// Old process: connections are being handed over.
+    migrate: Option<Migrate>,
+    /// Exec mode: connections collected for the new image.
+    exec_conns: Vec<Conn>,
+    /// Listeners whose server takes handed-over connections.
+    ports: Vec<PortEntry>,
+    /// New process: received connections waiting for their server.
+    pending_conns: Vec<Conn>,
 }
 
 /// A socket being handed over (or kept ready to be).
@@ -153,6 +192,64 @@ struct Listener {
     role: Role,
     addr: SocketAddr,
     fd: OwnedFd,
+}
+
+/// A live connection being handed over: the socket, the listener it belongs
+/// to, and its session state (holding TLS secrets, wiped on drop).
+struct Conn {
+    role: Role,
+    addr: SocketAddr,
+    fd: OwnedFd,
+    state: SecretBuf,
+}
+
+/// An in-progress connection handover (old process).
+struct Migrate {
+    // Only the thread-pool runtime moves connections.
+    #[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+    deadline: Instant,
+    target: Target,
+}
+
+enum Target {
+    /// Send each connection to the new process over this channel; `None` once
+    /// the channel was closed (DONE sent, or a send failed).
+    Spawn(Arc<Mutex<Option<UnixStream>>>),
+    /// Collect connections into `State::exec_conns`.
+    Exec,
+}
+
+/// A server listener that takes handed-over connections.
+struct PortEntry {
+    run: u64,
+    role: Role,
+    addr: SocketAddr,
+    /// Where received connections go; `None` until the runtime attaches.
+    sink: Option<Sink>,
+}
+
+/// Receives connections handed over from the previous process.
+pub(crate) type Sink = Arc<dyn Fn(Adopted) + Send + Sync>;
+
+/// A connection handed over from the previous process: its socket and its
+/// session state (`Session::decode_state`), which holds TLS secrets and is
+/// wiped on drop.
+#[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+pub(crate) struct Adopted {
+    pub(crate) stream: TcpStream,
+    pub(crate) state: SecretBuf,
+}
+
+/// What a runtime should do with an open connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+pub(crate) enum Migration {
+    /// Keep serving it as usual.
+    Serve,
+    /// Hand it over at its next quiescent point ([`ConnPort::hand_off`]).
+    HandOff,
+    /// Close it now: an exec handover is past its deadline.
+    Close,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,25 +333,39 @@ impl Upgrade {
         self.lock().ready_timeout = Some(timeout);
     }
 
+    /// Set how long open connections are given to reach a point where they
+    /// can be handed over to the new process (default
+    /// [`DEFAULT_MIGRATION_TIMEOUT`]). Past it, connections still busy are
+    /// finished by the old process ([`spawn_with`](Self::spawn_with)) or
+    /// closed ([`exec_with`](Self::exec_with), which waits at most this long
+    /// for them, plus any request handler still running).
+    pub fn set_migration_timeout(&self, timeout: Duration) {
+        self.lock().migration_timeout = Some(timeout);
+    }
+
     /// Tell the process we replaced that this one is serving, so it stops
     /// accepting. Sent automatically once every inherited socket has been
     /// claimed by a server; call this when the new configuration no longer uses
-    /// some of them (they are closed). No-op if not started by a spawn handover
-    /// or already sent.
+    /// some of them (they are closed, along with any connection handed over
+    /// for them). No-op if not started by a spawn handover or already sent.
     pub fn ready(&self) -> Result<()> {
         let mut st = self.lock();
         st.inherited.clear();
-        send_ready(&mut st)
+        prune_pending(&mut st);
+        drop(st);
+        self.send_ready()
     }
 
     /// Start the new process **alongside** this one and hand it every socket.
     ///
     /// `launch` receives the environment variables the new process needs and
     /// must start it with them, inheriting this process's descriptors (the
-    /// default for [`std::process::Command`]). Once the new process reports ready,
-    /// every server attached to this handle stops accepting, finishes its
-    /// in-flight connections, and its `run*` call returns `Ok(())`; this method
-    /// returns as soon as the handover is done (it does not wait for the drain).
+    /// default for [`std::process::Command`]). Once the new process reports
+    /// ready, every server attached to this handle stops accepting, hands its
+    /// open connections over as they become idle (thread-pool runtime),
+    /// finishes the others, and its `run*` call returns `Ok(())`; this method
+    /// returns as soon as the new process took over (it does not wait for
+    /// the connections).
     ///
     /// If `launch` fails, the new process exits, or it does not report ready
     /// within the [ready timeout](Self::set_ready_timeout), it is killed, an
@@ -264,7 +375,7 @@ impl Upgrade {
         F: FnOnce(Vec<(String, String)>) -> std::result::Result<Child, E>,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (snapshot, timeout) = {
+        let (snapshot, timeout, migration_timeout) = {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return Err(bad("an upgrade is already in progress"));
@@ -273,6 +384,7 @@ impl Upgrade {
             (
                 snapshot(&st),
                 st.ready_timeout.unwrap_or(DEFAULT_READY_TIMEOUT),
+                st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
             )
         };
         let result = (|| {
@@ -284,14 +396,17 @@ impl Upgrade {
                 .map_err(|e| Error::Upgrade(format!("starting the new process: {}", e.into())))?;
             drop(theirs);
             match hand_over_and_wait(&ours, &snapshot, &mut child, timeout) {
-                Ok(()) => {
-                    // Best effort: the new process may not listen for it.
-                    let _ = send_frame(&ours, kind::DONE, &[], &[]);
+                Ok(takes_conns) => {
                     eprintln!(
-                        "httpsd: upgrade: handed over to process {}, draining",
-                        child.id()
+                        "httpsd: upgrade: handed over to process {}, {}",
+                        child.id(),
+                        if takes_conns {
+                            "moving connections"
+                        } else {
+                            "draining"
+                        }
                     );
-                    Ok(())
+                    Ok((ours, takes_conns))
                 }
                 Err(e) => {
                     // A send failure usually means the new process died; say so.
@@ -313,17 +428,73 @@ impl Upgrade {
             }
         })();
         let mut st = self.lock();
-        match result {
-            Ok(()) => {
+        let result = match result {
+            Ok((ours, takes_conns)) => {
+                let channel = if takes_conns {
+                    // Keep the channel: connections go over it as they become
+                    // idle, until every server has stopped (or the deadline).
+                    let deadline = Instant::now() + migration_timeout;
+                    let channel = Arc::new(Mutex::new(
+                        ours.set_write_timeout(Some(CONN_SEND_TIMEOUT))
+                            .is_ok()
+                            .then_some(ours),
+                    ));
+                    st.migrate = Some(Migrate {
+                        deadline,
+                        target: Target::Spawn(Arc::clone(&channel)),
+                    });
+                    self.inner.migrating.store(true, Ordering::SeqCst);
+                    Some((channel, deadline))
+                } else {
+                    // Best effort: an older new process does not listen for it.
+                    let _ = send_frame(&ours, kind::DONE, &[], &[]);
+                    None
+                };
                 st.phase = Phase::HandedOver;
                 for (_, s) in &st.runs {
                     s.trigger();
                 }
+                if let Some((channel, deadline)) = channel {
+                    let upgrade = self.clone();
+                    std::thread::spawn(move || upgrade.finish_spawn(channel, deadline));
+                }
+                Ok(())
             }
-            Err(_) => st.phase = Phase::Serving,
-        }
+            Err(e) => {
+                st.phase = Phase::Serving;
+                Err(e)
+            }
+        };
         self.inner.cond.notify_all();
         result
+    }
+
+    /// Spawn mode, after the new process took over: once every server has
+    /// stopped (all connections handed over or finished) or the migration
+    /// deadline passed, tell the new process nothing more follows.
+    fn finish_spawn(&self, channel: Arc<Mutex<Option<UnixStream>>>, deadline: Instant) {
+        let mut st = self.lock();
+        while !st.runs.is_empty() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            st = self
+                .inner
+                .cond
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if matches!(&st.migrate, Some(Migrate { target: Target::Spawn(c), .. }) if Arc::ptr_eq(c, &channel))
+        {
+            st.migrate = None;
+            self.inner.migrating.store(false, Ordering::SeqCst);
+        }
+        drop(st);
+        // Under the channel lock, so no connection is sent after DONE.
+        if let Some(sock) = lock_ignoring_poison(&channel).take() {
+            let _ = send_frame(&sock, kind::DONE, &[], &[]);
+        }
     }
 
     /// [`spawn_with`](Self::spawn_with) running `program` with this process's
@@ -342,16 +513,19 @@ impl Upgrade {
     /// socket and the PID.
     ///
     /// Every server attached to this handle stops accepting (its sockets stay
-    /// open: new connections queue in the kernel backlog) and finishes its
-    /// in-flight connections. Then the handover state is written to an
-    /// anonymous file and `exec` is called: it receives the environment
-    /// variables the new process needs and must `exec` the new binary with them
-    /// (e.g. `std::os::unix::process::CommandExt::exec`), returning only on
-    /// failure.
+    /// open: new connections queue in the kernel backlog). Open connections
+    /// are collected for the new image as they become idle (thread-pool
+    /// runtime); those still busy at the [migration
+    /// timeout](Self::set_migration_timeout) are closed, and other runtimes
+    /// finish theirs. Then the handover state is written to an anonymous file
+    /// and `exec` is called: it receives the environment variables the new
+    /// process needs and must `exec` the new binary with them (e.g.
+    /// `std::os::unix::process::CommandExt::exec`), returning only on failure.
     ///
     /// Only returns on failure. If the failure happens before the servers were
     /// stopped they keep serving; if `exec` itself fails, the servers have
-    /// stopped and their `run*` calls return the error.
+    /// stopped (the collected connections are closed) and their `run*` calls
+    /// return the error.
     pub fn exec_with<F, E>(&self, exec: F) -> Error
     where
         F: FnOnce(Vec<(String, String)>) -> E,
@@ -365,6 +539,12 @@ impl Upgrade {
             match snapshot(&st) {
                 Ok(s) => {
                     st.phase = Phase::Exec;
+                    st.migrate = Some(Migrate {
+                        deadline: Instant::now()
+                            + st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
+                        target: Target::Exec,
+                    });
+                    self.inner.migrating.store(true, Ordering::SeqCst);
                     for (_, s) in &st.runs {
                         s.trigger();
                     }
@@ -373,17 +553,23 @@ impl Upgrade {
                 Err(e) => return e,
             }
         };
-        // Wait for every server to drain and stop.
-        {
+        // Wait for every server to hand over its connections and stop.
+        let conns = {
             let mut st = self.lock();
             while !st.runs.is_empty() {
                 st = self.inner.cond.wait(st).unwrap_or_else(|e| e.into_inner());
             }
-        }
-        let err = match write_state_file(&snapshot) {
+            st.migrate = None;
+            self.inner.migrating.store(false, Ordering::SeqCst);
+            std::mem::take(&mut st.exec_conns)
+        };
+        let err = match write_state_file(&snapshot, &conns) {
             Ok(file) => {
-                let mut inheritable: Vec<RawFd> =
-                    snapshot.iter().map(|l| l.fd.as_raw_fd()).collect();
+                let mut inheritable: Vec<RawFd> = snapshot
+                    .iter()
+                    .map(|l| l.fd.as_raw_fd())
+                    .chain(conns.iter().map(|c| c.fd.as_raw_fd()))
+                    .collect();
                 inheritable.push(file.as_raw_fd());
                 match inheritable
                     .iter()
@@ -396,10 +582,12 @@ impl Upgrade {
                     }
                     Err(e) => Error::Io(e),
                 }
-                // `file` and `snapshot` drop here, closing the descriptors.
+                // `file`, `snapshot` and `conns` drop here, closing the
+                // descriptors (and wiping the connections' secrets).
             }
             Err(e) => e,
         };
+        drop(conns);
         let mut st = self.lock();
         st.phase = Phase::ExecFailed;
         self.inner.cond.notify_all();
@@ -420,7 +608,7 @@ impl Upgrade {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock_ignoring_poison(&self.inner.state)
     }
 
     // --- receiving side ------------------------------------------------------
@@ -441,13 +629,7 @@ impl Upgrade {
             }
             reader.feed(&buf[..n]);
             while let Some(frame) = reader.next_frame()? {
-                let mut frame_fds = Vec::with_capacity(frame.fds.len());
-                for _ in 0..frame.fds.len() {
-                    frame_fds.push(
-                        fds.pop_front()
-                            .ok_or_else(|| bad("handover frame is missing descriptors"))?,
-                    );
-                }
+                let frame_fds = take_fds(&mut fds, frame.fds.len())?;
                 if hello.is_none() {
                     if frame.kind != kind::HELLO {
                         return Err(bad("handover stream does not start with HELLO"));
@@ -466,13 +648,15 @@ impl Upgrade {
                 }
             }
         }
-        // Keep the channel for READY; it no longer needs a read timeout.
+        // Keep the channel for READY and, after it, the connections; it no
+        // longer needs a read timeout.
         sock.set_read_timeout(None)?;
         let mut st = self.lock();
         st.upgraded = true;
         st.prev_version = hello;
         st.inherited = received;
         st.prev = Some(sock);
+        st.prev_rest = Some((reader, fds));
         Ok(())
     }
 
@@ -480,11 +664,15 @@ impl Upgrade {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        // The state may hold TLS secrets: empty the file (its pages) too.
+        let _ = file.set_len(0);
         drop(file);
         let mut reader = FrameReader::default();
         reader.feed(&bytes);
+        wire::wipe(&mut bytes);
         let mut seen = HashSet::new();
         let mut received = Vec::new();
+        let mut conns = Vec::new();
         let mut hello = None;
         while let Some(frame) = reader.next_frame()? {
             // Adopt this frame's descriptors first so they are closed even if
@@ -509,6 +697,11 @@ impl Upgrade {
                         received.push(l);
                     }
                 }
+                kind::CONN => {
+                    if let Some(c) = accept_conn(&frame.payload, frame_fds) {
+                        conns.push(c);
+                    }
+                }
                 kind::DONE => break,
                 _ => {}
             }
@@ -520,7 +713,95 @@ impl Upgrade {
         st.upgraded = true;
         st.prev_version = hello;
         st.inherited = received;
+        // Each waits for the server that claims its listener.
+        st.pending_conns = conns;
+        prune_pending(&mut st);
         Ok(())
+    }
+
+    /// Spawn mode, new process: send READY (once), then start receiving the
+    /// connections the old process hands over.
+    fn send_ready(&self) -> Result<()> {
+        let mut st = self.lock();
+        if st.ready_sent {
+            return Ok(());
+        }
+        st.ready_sent = true;
+        let Some(sock) = &st.prev else {
+            return Ok(());
+        };
+        // Our HELLO tells the old process we take connections.
+        send_frame(sock, kind::READY, &[], &wire::hello())?;
+        let receiver = sock.try_clone();
+        let (reader, fds) = st.prev_rest.take().unwrap_or_default();
+        drop(st);
+        match receiver {
+            Ok(sock) => {
+                let upgrade = self.clone();
+                std::thread::Builder::new()
+                    .name("httpsd-upgrade-recv".into())
+                    .spawn(move || upgrade.receive_conns(sock, reader, fds))?;
+            }
+            Err(e) => eprintln!("httpsd: upgrade: cannot receive connections: {e}"),
+        }
+        Ok(())
+    }
+
+    /// Spawn mode, new process: route each connection the old process sends
+    /// to its server, until DONE or the channel closes.
+    fn receive_conns(&self, sock: UnixStream, mut reader: FrameReader, mut fds: VecDeque<OwnedFd>) {
+        let mut buf = vec![0u8; 64 * 1024];
+        let result = (|| -> Result<()> {
+            loop {
+                while let Some(frame) = reader.next_frame()? {
+                    let frame_fds = take_fds(&mut fds, frame.fds.len())?;
+                    match frame.kind {
+                        kind::CONN => {
+                            if let Some(c) = accept_conn(&frame.payload, frame_fds) {
+                                self.route(c);
+                            }
+                        }
+                        kind::DONE => return Ok(()),
+                        _ => {}
+                    }
+                }
+                let mut got = Vec::new();
+                let n = sys::recv_with_fds(&sock, &mut buf, &mut got)?;
+                fds.extend(got);
+                if n == 0 {
+                    return Ok(());
+                }
+                reader.feed(&buf[..n]);
+                // The chunk may hold TLS secrets.
+                buf[..n].fill(0);
+            }
+        })();
+        wire::wipe(&mut buf);
+        if let Err(e) = result {
+            eprintln!("httpsd: upgrade: receiving connections: {e}");
+        }
+    }
+
+    /// Deliver a received connection to the server listening where it was
+    /// accepted, keep it until that server is up, or close it if none will.
+    fn route(&self, conn: Conn) {
+        let mut st = self.lock();
+        let port = st
+            .ports
+            .iter()
+            .find(|p| p.role == conn.role && p.addr == conn.addr);
+        let sink = match port {
+            Some(p) => p.sink.clone(),
+            None if st.inherited.iter().any(|l| conn.matches(l)) => None,
+            None => return, // nobody takes it: close
+        };
+        match sink {
+            Some(sink) => {
+                drop(st);
+                sink(conn.into_adopted());
+            }
+            None => st.pending_conns.push(conn),
+        }
     }
 
     // --- crate-internal: used by the runtimes --------------------------------
@@ -543,8 +824,7 @@ impl Upgrade {
 
     /// Take the inherited socket for `role` bound to one of `addrs`, if any. A
     /// requested port 0 matches an inherited socket on the same IP.
-    fn claim(&self, role: Role, addrs: &[SocketAddr]) -> Option<OwnedFd> {
-        let mut st = self.lock();
+    fn claim(st: &mut State, role: Role, addrs: &[SocketAddr]) -> Option<OwnedFd> {
         let exact = st.inherited.iter().position(|l| {
             l.role == role
                 && addrs
@@ -556,13 +836,32 @@ impl Upgrade {
                 l.role == role && addrs.iter().any(|a| a.port() == 0 && a.ip() == l.addr.ip())
             })
         })?;
-        let fd = st.inherited.remove(pos).fd;
-        if st.inherited.is_empty()
-            && let Err(e) = send_ready(&mut st)
-        {
+        Some(st.inherited.remove(pos).fd)
+    }
+
+    /// Once every inherited socket has been claimed, tell the old process.
+    fn ready_if_all_claimed(&self) {
+        let all = {
+            let st = self.lock();
+            st.inherited.is_empty() && !st.ready_sent
+        };
+        if all && let Err(e) = self.send_ready() {
             eprintln!("httpsd: upgrade: could not notify the old process: {e}");
         }
-        Some(fd)
+    }
+}
+
+impl Conn {
+    fn matches(&self, l: &Listener) -> bool {
+        self.role == l.role && self.addr == l.addr
+    }
+
+    fn into_adopted(self) -> Adopted {
+        let stream = TcpStream::from(self.fd);
+        Adopted {
+            stream,
+            state: self.state,
+        }
     }
 }
 
@@ -573,24 +872,42 @@ pub(crate) struct RunGuard {
 }
 
 impl RunGuard {
-    /// Bind (or take over) the TCP listener for `role` on `addrs`.
-    pub(crate) fn tcp_listener(&self, role: Role, addrs: &[SocketAddr]) -> Result<TcpListener> {
-        let listener = match self.upgrade.claim(role, addrs) {
+    /// Bind (or take over) the TCP listener for `role` on `addrs`. With
+    /// `takes_conns`, the runtime also takes the connections handed over for
+    /// it (and hands its own over): it gets a [`ConnPort`] for that.
+    pub(crate) fn tcp_listener(
+        &self,
+        role: Role,
+        addrs: &[SocketAddr],
+        takes_conns: bool,
+    ) -> Result<(TcpListener, Option<ConnPort>)> {
+        let claimed = Upgrade::claim(&mut self.upgrade.lock(), role, addrs);
+        let listener = match claimed {
             Some(fd) => TcpListener::from(fd),
             None => TcpListener::bind(addrs)?,
         };
-        self.register(role, listener.local_addr()?, listener.as_fd())?;
-        Ok(listener)
+        let addr = listener.local_addr()?;
+        self.register(role, addr, listener.as_fd(), takes_conns)?;
+        self.upgrade.ready_if_all_claimed();
+        let port = takes_conns.then(|| ConnPort {
+            upgrade: self.upgrade.clone(),
+            run: self.id,
+            role,
+            addr,
+        });
+        Ok((listener, port))
     }
 
     /// Bind (or take over) the UDP socket for `role` on `addrs`.
     #[cfg(feature = "h3")]
     pub(crate) fn udp_socket(&self, role: Role, addrs: &[SocketAddr]) -> Result<UdpSocket> {
-        let socket = match self.upgrade.claim(role, addrs) {
+        let claimed = Upgrade::claim(&mut self.upgrade.lock(), role, addrs);
+        let socket = match claimed {
             Some(fd) => UdpSocket::from(fd),
             None => UdpSocket::bind(addrs)?,
         };
-        self.register(role, socket.local_addr()?, socket.as_fd())?;
+        self.register(role, socket.local_addr()?, socket.as_fd(), false)?;
+        self.upgrade.ready_if_all_claimed();
         Ok(socket)
     }
 
@@ -599,12 +916,22 @@ impl RunGuard {
         role: Role,
         addr: SocketAddr,
         fd: std::os::fd::BorrowedFd<'_>,
+        takes_conns: bool,
     ) -> Result<()> {
         let fd = sys::dup(fd)?;
-        self.upgrade
-            .lock()
-            .listeners
-            .push((self.id, Listener { role, addr, fd }));
+        let mut st = self.upgrade.lock();
+        st.listeners.push((self.id, Listener { role, addr, fd }));
+        if takes_conns {
+            st.ports.push(PortEntry {
+                run: self.id,
+                role,
+                addr,
+                sink: None,
+            });
+        } else {
+            // This server takes no connections: close those received for it.
+            prune_pending(&mut st);
+        }
         Ok(())
     }
 
@@ -635,8 +962,150 @@ impl Drop for RunGuard {
         let mut st = self.upgrade.lock();
         st.runs.retain(|(id, _)| *id != self.id);
         st.listeners.retain(|(id, _)| *id != self.id);
+        st.ports.retain(|p| p.run != self.id);
+        prune_pending(&mut st);
         self.upgrade.inner.cond.notify_all();
     }
+}
+
+/// A server listener's link to the connection handover: lets its runtime
+/// hand connections over (old process) and receive them (new process). Only
+/// the thread-pool runtime uses one.
+#[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+pub(crate) struct ConnPort {
+    upgrade: Upgrade,
+    run: u64,
+    role: Role,
+    addr: SocketAddr,
+}
+
+#[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+impl ConnPort {
+    /// What to do with an open connection right now. Cheap while no upgrade
+    /// is in progress.
+    pub(crate) fn status(&self) -> Migration {
+        if !self.upgrade.inner.migrating.load(Ordering::Relaxed) {
+            return Migration::Serve;
+        }
+        let st = self.upgrade.lock();
+        match &st.migrate {
+            None => Migration::Serve,
+            Some(m) if Instant::now() < m.deadline => Migration::HandOff,
+            Some(Migrate {
+                target: Target::Exec,
+                ..
+            }) => Migration::Close,
+            Some(_) => Migration::Serve,
+        }
+    }
+
+    /// Hand `stream`, captured at a quiescent point as `state`
+    /// (`Session::export_state`), over to the new process. On `true` the new
+    /// process owns the connection: drop `stream` (closing only this
+    /// process's descriptor) without writing to it again. On `false` nothing
+    /// was handed over; keep serving it.
+    pub(crate) fn hand_off(&self, stream: &TcpStream, state: &[u8]) -> bool {
+        let channel = {
+            let mut st = self.upgrade.lock();
+            match &st.migrate {
+                Some(m) if Instant::now() < m.deadline => match &m.target {
+                    Target::Spawn(channel) => Arc::clone(channel),
+                    Target::Exec => {
+                        let Ok(fd) = sys::dup(stream.as_fd()) else {
+                            return false;
+                        };
+                        let mut copy = SecretBuf::with_capacity(state.len());
+                        copy.extend_from_slice(state);
+                        st.exec_conns.push(Conn {
+                            role: self.role,
+                            addr: self.addr,
+                            fd,
+                            state: copy,
+                        });
+                        return true;
+                    }
+                },
+                _ => return false,
+            }
+        };
+        let mut channel = lock_ignoring_poison(&channel);
+        let Some(sock) = channel.as_ref() else {
+            return false;
+        };
+        let frame = wire::encode_conn_frame(-1, self.role, self.addr, state);
+        match sys::send_with_fds(sock, &frame, &[stream.as_raw_fd()]) {
+            Ok(()) => true,
+            Err(e) => {
+                // The stream may now hold a partial frame: send nothing more.
+                eprintln!("httpsd: upgrade: handing a connection over failed: {e}");
+                channel.take();
+                false
+            }
+        }
+    }
+
+    /// Start taking the connections handed over for this listener: `sink`
+    /// receives each (already waiting ones at once). It runs on the thread
+    /// receiving them, so it should only queue the connection.
+    pub(crate) fn attach(&self, sink: Sink) {
+        let waiting = {
+            let mut st = self.upgrade.lock();
+            let Some(port) = st
+                .ports
+                .iter_mut()
+                .find(|p| p.run == self.run && p.role == self.role)
+            else {
+                return;
+            };
+            port.sink = Some(Arc::clone(&sink));
+            let (mine, rest): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut st.pending_conns)
+                .into_iter()
+                .partition(|c| c.role == self.role && c.addr == self.addr);
+            st.pending_conns = rest;
+            mine
+        };
+        for conn in waiting {
+            sink(conn.into_adopted());
+        }
+    }
+
+    /// Stop taking connections (the server is stopping); later ones are closed.
+    /// Releases the sink.
+    pub(crate) fn detach(&self) {
+        let mut st = self.upgrade.lock();
+        st.ports
+            .retain(|p| !(p.run == self.run && p.role == self.role));
+        prune_pending(&mut st);
+    }
+}
+
+/// Close received connections that no server will take: neither a server
+/// with a port nor an unclaimed inherited listener matches them.
+fn prune_pending(st: &mut State) {
+    let pending = std::mem::take(&mut st.pending_conns);
+    st.pending_conns = pending
+        .into_iter()
+        .filter(|c| {
+            st.ports
+                .iter()
+                .any(|p| p.role == c.role && p.addr == c.addr)
+                || st.inherited.iter().any(|l| c.matches(l))
+        })
+        .collect();
+}
+
+fn lock_ignoring_poison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pop the `n` descriptors a frame received over the socket carries.
+fn take_fds(fds: &mut VecDeque<OwnedFd>, n: usize) -> Result<Vec<OwnedFd>> {
+    (0..n)
+        .map(|_| {
+            fds.pop_front()
+                .ok_or_else(|| bad("handover frame is missing descriptors"))
+        })
+        .collect()
 }
 
 /// Duplicate every registered socket, so the handover holds its own references.
@@ -685,15 +1154,28 @@ fn accept_listener(payload: &[u8], mut fds: Vec<OwnedFd>) -> Option<Listener> {
     })
 }
 
-fn send_ready(st: &mut State) -> Result<()> {
-    if st.ready_sent {
-        return Ok(());
+/// Turn a received `CONN` frame into a connection, or `None` (closing the
+/// descriptor) if it is unusable: unknown role, not a stream socket.
+fn accept_conn(payload: &[u8], mut fds: Vec<OwnedFd>) -> Option<Conn> {
+    let (role, addr, state) = match wire::parse_conn(payload) {
+        Ok(Some(v)) => v,
+        _ => return None,
+    };
+    if fds.len() != 1 || !role.is_stream() {
+        return None;
     }
-    st.ready_sent = true;
-    if let Some(sock) = &st.prev {
-        send_frame(sock, kind::READY, &[], &[])?;
+    let fd = fds.pop()?;
+    if sys::socket_type(fd.as_fd()).ok()? != libc::SOCK_STREAM {
+        return None;
     }
-    Ok(())
+    let mut copy = SecretBuf::with_capacity(state.len());
+    copy.extend_from_slice(state);
+    Some(Conn {
+        role,
+        addr,
+        fd,
+        state: copy,
+    })
 }
 
 fn send_frame(sock: &UnixStream, kind: u8, fds: &[RawFd], payload: &[u8]) -> Result<()> {
@@ -716,13 +1198,13 @@ fn wait_exit(child: &mut Child, grace: Duration) -> Option<std::process::ExitSta
 }
 
 /// Spawn mode, after the new process started: send it the sockets and wait for
-/// READY.
+/// READY. Returns whether the new process takes connections.
 fn hand_over_and_wait(
     sock: &UnixStream,
     listeners: &[Listener],
     child: &mut Child,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<bool> {
     send_frame(sock, kind::HELLO, &[], &wire::hello())?;
     for l in listeners {
         send_frame(
@@ -746,7 +1228,11 @@ fn hand_over_and_wait(
                 reader.feed(&buf[..n]);
                 while let Some(frame) = reader.next_frame()? {
                     if frame.kind == kind::READY {
-                        return Ok(());
+                        // An older new process sends an empty READY.
+                        let takes_conns = wire::parse_hello(&frame.payload)
+                            .is_ok_and(|(proto, _)| proto >= wire::PROTO_CONNS);
+                        sock.set_read_timeout(None)?;
+                        return Ok(takes_conns);
                     }
                 }
             }
@@ -770,7 +1256,7 @@ fn hand_over_and_wait(
 
 /// Exec mode: write the handover stream (descriptor numbers inline) to an
 /// anonymous file, rewound for the new process to read.
-fn write_state_file(listeners: &[Listener]) -> Result<File> {
+fn write_state_file(listeners: &[Listener], conns: &[Conn]) -> Result<File> {
     use std::io::Write;
     let mut out = wire::encode_frame(kind::HELLO, &[], &wire::hello());
     for l in listeners {
@@ -781,9 +1267,131 @@ fn write_state_file(listeners: &[Listener]) -> Result<File> {
         ));
     }
     out.extend(wire::encode_frame(kind::LISTENERS_END, &[], &[]));
-    out.extend(wire::encode_frame(kind::DONE, &[], &[]));
     let mut file = sys::state_file()?;
     file.write_all(&out)?;
+    // Connection frames carry TLS secrets: write each from its own wiped
+    // buffer rather than growing one big copy.
+    for c in conns {
+        let frame = wire::encode_conn_frame(c.fd.as_raw_fd(), c.role, c.addr, &c.state);
+        file.write_all(&frame)?;
+    }
+    file.write_all(&wire::encode_frame(kind::DONE, &[], &[]))?;
     file.rewind()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+
+    /// A connected loopback TCP pair.
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, _) = l.accept().unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn exec_state_file_carries_connections() {
+        let (mut client, server) = tcp_pair();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let conns = vec![Conn {
+            role: Role::Tcp,
+            addr,
+            fd: OwnedFd::from(server),
+            state: {
+                let mut s = SecretBuf::default();
+                s.extend_from_slice(b"state");
+                s
+            },
+        }];
+        let file = write_state_file(&[], &conns).unwrap();
+        // Hand the descriptor over the way exec would: the receiver adopts
+        // the number written in the file, so give up our ownership of it.
+        for c in conns {
+            let _ = c.fd.into_raw_fd();
+        }
+        let upgrade = Upgrade::new();
+        upgrade.receive_from_file(file).unwrap();
+        // No listener claims it and none is inherited: closed at once, so the
+        // client sees EOF.
+        assert!(upgrade.lock().pending_conns.is_empty());
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut client, &mut b).unwrap(), 0);
+    }
+
+    #[test]
+    fn received_connections_wait_for_their_server() {
+        let upgrade = Upgrade::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        upgrade.lock().inherited.push(Listener {
+            role: Role::Tcp,
+            addr,
+            fd: OwnedFd::from(listener),
+        });
+        let (mut client, server) = tcp_pair();
+        let mut state = SecretBuf::default();
+        state.extend_from_slice(b"xyz");
+        upgrade.route(Conn {
+            role: Role::Tcp,
+            addr,
+            fd: OwnedFd::from(server),
+            state,
+        });
+        assert_eq!(upgrade.lock().pending_conns.len(), 1);
+
+        // The server claims the listener, then attaches: the waiting
+        // connection is delivered, socket and state intact.
+        let run = upgrade.begin_run(&Shutdown::new());
+        let (_l, port) = run.tcp_listener(Role::Tcp, &[addr], true).unwrap();
+        let port = port.unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink_got = Arc::clone(&got);
+        port.attach(Arc::new(move |a: Adopted| {
+            sink_got.lock().unwrap().push(a);
+        }));
+        let mut got = got.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0].state[..], b"xyz");
+        got[0].stream.write_all(b"hi").unwrap();
+        let mut b = [0u8; 2];
+        std::io::Read::read_exact(&mut client, &mut b).unwrap();
+        assert_eq!(&b, b"hi");
+    }
+
+    #[test]
+    fn exec_hand_off_collects_until_the_deadline() {
+        let upgrade = Upgrade::new();
+        let run = upgrade.begin_run(&Shutdown::new());
+        let (_l, port) = run
+            .tcp_listener(Role::Tcp, &["127.0.0.1:0".parse().unwrap()], true)
+            .unwrap();
+        let port = port.unwrap();
+        let (_client, server) = tcp_pair();
+        assert_eq!(port.status(), Migration::Serve);
+        assert!(!port.hand_off(&server, b"s"));
+
+        {
+            let mut st = upgrade.lock();
+            st.migrate = Some(Migrate {
+                deadline: Instant::now() + Duration::from_secs(60),
+                target: Target::Exec,
+            });
+            upgrade.inner.migrating.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(port.status(), Migration::HandOff);
+        assert!(port.hand_off(&server, b"s"));
+        assert_eq!(upgrade.lock().exec_conns.len(), 1);
+
+        upgrade.lock().migrate.as_mut().unwrap().deadline = Instant::now();
+        assert_eq!(port.status(), Migration::Close);
+        assert!(!port.hand_off(&server, b"s"));
+    }
 }

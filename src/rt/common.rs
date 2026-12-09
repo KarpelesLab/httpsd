@@ -53,6 +53,22 @@ impl PeerLimiter {
     }
 }
 
+#[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+impl PeerLimiter {
+    /// Count a connection from `ip` even past the cap: one handed over from
+    /// the previous process, which already admitted it.
+    pub(crate) fn admit_always(self: &Arc<Self>, ip: Option<IpAddr>) -> PeerGuard {
+        let Some(ip) = ip.filter(|_| self.max_per_ip > 0) else {
+            return PeerGuard { limiter: None };
+        };
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        *counts.entry(ip).or_insert(0) += 1;
+        PeerGuard {
+            limiter: Some((Arc::clone(self), ip)),
+        }
+    }
+}
+
 /// Releases a per-IP connection slot when dropped. A `None` limiter is a no-op
 /// guard (limiting disabled or peer unattributable).
 pub(crate) struct PeerGuard {
@@ -203,13 +219,53 @@ impl Wake {
     }
 }
 
+/// A listener's link to seamless-upgrade connection handover: the serve loop
+/// asks it whether to hand the connection over (see [`crate::upgrade`]).
+#[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+pub(crate) use crate::upgrade::ConnPort as Port;
+
+/// Without the `upgrade` feature there is never a handover port.
+#[cfg(all(feature = "rt-threadpool", not(all(unix, feature = "upgrade"))))]
+pub(crate) enum Port {}
+
 #[cfg(feature = "rt-threadpool")]
-/// Drive one connection to completion over a blocking socket.
+/// While a handover port is attached, idle reads wake up this often to check
+/// whether the connection should move to a new process.
+const HANDOFF_TICK: Duration = Duration::from_millis(100);
+
+#[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+/// Whether the serve loop should stop here: the connection was handed over to
+/// a new process (when it is quiescent and one is taking connections), or an
+/// exec handover's deadline passed and it must close.
+fn handover(port: &Port, stream: &TcpStream, session: &Session) -> bool {
+    use crate::upgrade::Migration;
+    match port.status() {
+        Migration::Serve => false,
+        Migration::Close => true,
+        Migration::HandOff => session
+            .export_state()
+            .is_some_and(|state| port.hand_off(stream, &state)),
+    }
+}
+
+#[cfg(all(feature = "rt-threadpool", not(all(unix, feature = "upgrade"))))]
+fn handover(port: &Port, _: &TcpStream, _: &Session) -> bool {
+    match *port {}
+}
+
+#[cfg(feature = "rt-threadpool")]
+/// Drive one connection to completion over a blocking socket. With a handover
+/// `port`, the connection may instead end by moving to a new process (seamless
+/// upgrade); either way `Ok(())`.
 ///
 /// TLS is handled inside the [`Session`] (the handshake records flow through
 /// the same read/flush cycle), so the same loop serves HTTP and HTTPS.
-pub(crate) fn serve_blocking(stream: &mut TcpStream, session: &mut Session) -> Result<()> {
-    serve_blocking_prefed(stream, session, &[])
+pub(crate) fn serve_blocking(
+    stream: &mut TcpStream,
+    session: &mut Session,
+    port: Option<&Port>,
+) -> Result<()> {
+    serve_blocking_prefed(stream, session, &[], port)
 }
 
 #[cfg(feature = "rt-threadpool")]
@@ -219,24 +275,77 @@ pub(crate) fn serve_blocking_prefed(
     stream: &mut TcpStream,
     session: &mut Session,
     initial: &[u8],
+    port: Option<&Port>,
 ) -> Result<()> {
-    serve_blocking_window(stream, session, initial, IO_TIMEOUT)
+    serve_blocking_window(stream, session, initial, IO_TIMEOUT, port, false)
+}
+
+#[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+/// Like [`serve_blocking`] for a session handed over by the previous process
+/// (`Session::import_*`): first serves any complete request it carried along.
+pub(crate) fn serve_resumed(
+    stream: &mut TcpStream,
+    session: &mut Session,
+    port: Option<&Port>,
+) -> Result<()> {
+    serve_blocking_window(stream, session, &[], IO_TIMEOUT, port, true)
+}
+
+#[cfg(feature = "rt-threadpool")]
+/// Write everything the session has to send. Keeps pulling until the engine has
+/// nothing more — a file body is streamed in bounded chunks across successive
+/// `to_send` calls, so it must be drained in full before going back to read (a
+/// slow GET client sends nothing more, so a single flush would stall mid-body).
+fn flush(stream: &mut TcpStream, session: &mut Session) -> Result<()> {
+    loop {
+        match session.to_send() {
+            Ok(out) if !out.is_empty() => {
+                stream.write_all(&out)?;
+                stream.flush()?;
+                if !session.has_output() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "rt-threadpool")]
 /// The blocking drive loop, with the inactivity/throughput `window` as a
 /// parameter (always [`IO_TIMEOUT`] in production; shortened by tests).
+#[cfg_attr(not(all(unix, feature = "upgrade")), allow(unused_variables))]
 fn serve_blocking_window(
     stream: &mut TcpStream,
     session: &mut Session,
     initial: &[u8],
     window: Duration,
+    port: Option<&Port>,
+    resumed: bool,
 ) -> Result<()> {
     session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
     let wake = Arc::new(Wake::default());
     {
         let wake = Arc::clone(&wake);
         session.set_waker(move || wake.notify());
+    }
+
+    // With a handover port, idle reads wake up every tick (to notice an
+    // upgrade promptly) and the inactivity window is enforced in software
+    // below; without one the socket's own timeout is the window.
+    let read_timeout = if port.is_some() {
+        HANDOFF_TICK.min(window)
+    } else {
+        window
+    };
+    if port.is_some() {
+        let _ = stream.set_read_timeout(Some(read_timeout));
+    }
+    #[cfg(all(unix, feature = "upgrade"))]
+    if resumed {
+        session.resume();
+        flush(stream, session)?;
     }
 
     let mut buf = [0u8; READ_BUF];
@@ -266,6 +375,14 @@ fn serve_blocking_window(
         r
     };
     loop {
+        // Between two passes nothing is half-done on our side: the place to
+        // hand the connection over, if an upgrade wants it.
+        if let Some(port) = port
+            && pending.is_empty()
+            && handover(port, stream, session)
+        {
+            return Ok(());
+        }
         let received = if !pending.is_empty() {
             let r = feed(session, pending, &mut window_deadline);
             window_bytes = window_bytes.saturating_add(pending.len());
@@ -293,10 +410,28 @@ fn serve_blocking_window(
             }
         } else {
             if probing {
-                let _ = stream.set_read_timeout(Some(window));
+                let _ = stream.set_read_timeout(Some(read_timeout));
                 probing = false;
             }
-            let n = stream.read(&mut buf)?;
+            let n = match stream.read(&mut buf) {
+                Ok(n) => n,
+                // A handover tick: nothing arrived. Enforce the window here
+                // (`window_bytes` is below the floor, or it would have been
+                // reset), then loop to re-check the handover.
+                Err(e)
+                    if port.is_some()
+                        && matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                {
+                    if Instant::now() >= window_deadline {
+                        break; // idle or trickling for a whole window
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 break; // peer closed
             }
@@ -316,23 +451,8 @@ fn serve_blocking_window(
 
         // Always flush queued output before acting on a parse error: a failed
         // feed may have produced a TLS alert (e.g. a refused renegotiation), and
-        // the peer should receive it rather than a bare connection reset. Keep
-        // pulling until the engine has nothing more — a file body is streamed in
-        // bounded chunks across successive `to_send` calls, so we must fully
-        // drain it here before going back to read (a slow GET client sends
-        // nothing more, so a single flush would stall mid-body).
-        loop {
-            match session.to_send() {
-                Ok(out) if !out.is_empty() => {
-                    stream.write_all(&out)?;
-                    stream.flush()?;
-                    if !session.has_output() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        // the peer should receive it rather than a bare connection reset.
+        flush(stream, session)?;
 
         received?;
         if session.wants_close() {
@@ -373,7 +493,7 @@ mod tests {
                 Response::new(StatusCode::OK).body("done\n")
             };
             let mut session = Session::plain(SessionConfig::new(Arc::new(handler)));
-            let _ = serve_blocking_window(&mut stream, &mut session, &[], window);
+            let _ = serve_blocking_window(&mut stream, &mut session, &[], window, None, false);
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -413,6 +533,48 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: x\r\n",
         );
         assert!(out.is_empty(), "got: {:?}", String::from_utf8_lossy(&out));
+    }
+
+    #[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+    /// With a handover port the socket reads in short ticks; the inactivity
+    /// and throughput window must still be enforced (in software), and a
+    /// keep-alive connection still served normally while no upgrade runs.
+    #[test]
+    fn handover_ticks_keep_the_window_rules() {
+        use crate::rt::Shutdown;
+        use crate::upgrade::{Role, Upgrade};
+        let upgrade = Upgrade::new();
+        let run = upgrade.begin_run(&Shutdown::new());
+        let (listener, port) = run
+            .tcp_listener(Role::Tcp, &["127.0.0.1:0".parse().unwrap()], true)
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let window = Duration::from_millis(600);
+        let server = std::thread::spawn(move || {
+            let port = port.unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let handler = |_req: &Request| Response::new(StatusCode::OK).body("done\n");
+            let mut session = Session::plain(SessionConfig::new(Arc::new(handler)));
+            let started = std::time::Instant::now();
+            let _ =
+                serve_blocking_window(&mut stream, &mut session, &[], window, Some(&port), false);
+            started.elapsed()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\n")
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        let elapsed = server.join().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.ends_with("done\n"), "got: {text:?}");
+        // Then dropped for stalling: after the window, not at the first tick.
+        assert!(elapsed >= window, "{elapsed:?}");
+        assert!(elapsed < window * 3, "{elapsed:?}");
     }
 
     fn ip(n: u8) -> Option<IpAddr> {

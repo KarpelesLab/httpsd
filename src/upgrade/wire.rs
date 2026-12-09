@@ -25,7 +25,14 @@ pub(crate) const MAGIC: &[u8; 8] = b"HTTPSDUP";
 /// The protocol version this build writes. A receiver accepts any version with
 /// the same major (high byte); minor bumps only add frame kinds or trailing
 /// payload fields, which older receivers ignore.
-pub(crate) const PROTO_VERSION: u16 = 0x0100;
+///
+/// * `0x0100` — listeners only.
+/// * `0x0101` — adds [`CONN`](kind::CONN) frames (live connections) and the
+///   `READY` payload (the new process's `HELLO`, so the old one knows it may
+///   send connections).
+pub(crate) const PROTO_VERSION: u16 = 0x0101;
+/// The first protocol version whose receivers take [`CONN`](kind::CONN) frames.
+pub(crate) const PROTO_CONNS: u16 = 0x0101;
 /// Upper bound on a frame's size, so a corrupt length can't trigger a huge
 /// allocation.
 pub(crate) const MAX_FRAME: usize = 16 << 20;
@@ -41,9 +48,62 @@ pub(crate) mod kind {
     /// old → new: all listeners have been sent.
     pub(crate) const LISTENERS_END: u8 = 3;
     /// new → old: the new process is serving; the old one may stop accepting.
+    /// Since 0x0101 the payload is the new process's `HELLO` payload (empty
+    /// from older senders).
     pub(crate) const READY: u8 = 4;
     /// old → new: the handover is complete; nothing more follows.
     pub(crate) const DONE: u8 = 5;
+    /// old → new (since 0x0101): one live connection (1 fd), at a quiescent
+    /// point: the listener it was accepted on and its session state (see
+    /// [`parse_conn`](super::parse_conn)). A receiver that skips it closes the socket,
+    /// which is the safe fallback: the client sees an idle connection close.
+    pub(crate) const CONN: u8 = 6;
+}
+
+/// A byte buffer that may hold connection secrets (an exported TLS state):
+/// wiped on drop. Size it up front (`with_capacity`) where possible, since a
+/// reallocation leaves an unwiped copy behind.
+#[derive(Default)]
+pub(crate) struct SecretBuf(Vec<u8>);
+
+impl SecretBuf {
+    pub(crate) fn with_capacity(n: usize) -> SecretBuf {
+        SecretBuf(Vec::with_capacity(n))
+    }
+}
+
+impl std::ops::Deref for SecretBuf {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretBuf {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for SecretBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretBuf([REDACTED; {} bytes])", self.0.len())
+    }
+}
+
+/// Zero a buffer's whole capacity and empty it. Secrets only exist with TLS
+/// compiled in; without it this just clears.
+pub(crate) fn wipe(v: &mut Vec<u8>) {
+    #[cfg(feature = "tls")]
+    purecrypto::zeroize::Zeroize::zeroize(v);
+    #[cfg(not(feature = "tls"))]
+    v.clear();
 }
 
 /// What a listening socket is used for, so the new process can match it to the
@@ -75,19 +135,26 @@ impl Role {
 }
 
 /// A decoded frame. `fds` holds the raw numbers from the frame (meaningful only
-/// in a state file; `-1` over a socket).
-#[derive(Debug, PartialEq, Eq)]
+/// in a state file; `-1` over a socket). The payload may hold secrets (a
+/// `CONN` frame's TLS state) and is wiped on drop.
+#[derive(Debug)]
 pub(crate) struct Frame {
     pub(crate) kind: u8,
     pub(crate) fds: Vec<i32>,
-    pub(crate) payload: Vec<u8>,
+    pub(crate) payload: SecretBuf,
 }
 
 /// Serialize one frame.
 pub(crate) fn encode_frame(kind: u8, fds: &[i32], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 2 + 4 * fds.len() + payload.len());
+    put_frame(&mut out, kind, fds, payload);
+    out
+}
+
+/// Append one serialized frame to `out`.
+pub(crate) fn put_frame(out: &mut Vec<u8>, kind: u8, fds: &[i32], payload: &[u8]) {
     assert!(fds.len() <= MAX_FDS);
     let body_len = 2 + 4 * fds.len() + payload.len();
-    let mut out = Vec::with_capacity(4 + body_len);
     out.extend_from_slice(&(body_len as u32).to_be_bytes());
     out.push(kind);
     out.push(fds.len() as u8);
@@ -95,18 +162,63 @@ pub(crate) fn encode_frame(kind: u8, fds: &[i32], payload: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&fd.to_be_bytes());
     }
     out.extend_from_slice(payload);
+}
+
+/// A `CONN` frame, serialized into a wiped-on-drop buffer: it carries the
+/// connection's TLS state.
+pub(crate) fn encode_conn_frame(fd: i32, role: Role, addr: SocketAddr, state: &[u8]) -> SecretBuf {
+    // Same leading fields as a `LISTENER` payload.
+    let head = listener(role, addr);
+    let payload_len = head.len() + 4 + state.len();
+    let mut out = SecretBuf::with_capacity(4 + 2 + 4 + payload_len);
+    out.extend_from_slice(&((2 + 4 + payload_len) as u32).to_be_bytes());
+    out.push(kind::CONN);
+    out.push(1);
+    out.extend_from_slice(&fd.to_be_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&(state.len() as u32).to_be_bytes());
+    out.extend_from_slice(state);
     out
 }
 
-/// Incremental frame parser over a byte stream.
+/// Parse a `CONN` payload: role, the address of the listener the connection
+/// was accepted on, and its session state (opaque here; see
+/// `Session::export_state`). `Ok(None)` for a role this build doesn't know.
+///
+/// ```text
+/// role u8 ‖ listener address str ‖ state-length u32 ‖ state
+/// ```
+pub(crate) fn parse_conn(p: &[u8]) -> Result<Option<(Role, SocketAddr, &[u8])>> {
+    let mut c = Cursor(p);
+    let role = c.u8()?;
+    let addr = c.str()?.parse().map_err(|_| bad("bad listener address"))?;
+    let state = c.bytes()?;
+    Ok(Role::from_u8(role).map(|r| (r, addr, state)))
+}
+
+/// Incremental frame parser over a byte stream. Its buffer may hold `CONN`
+/// frames' secrets, so it is wiped as frames are consumed and on drop.
 #[derive(Default)]
 pub(crate) struct FrameReader {
     buf: Vec<u8>,
 }
 
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        wipe(&mut self.buf);
+    }
+}
+
 impl FrameReader {
     /// Append received bytes.
     pub(crate) fn feed(&mut self, data: &[u8]) {
+        if self.buf.len() + data.len() > self.buf.capacity() {
+            // Grow by hand so the old allocation is wiped, not just freed.
+            let mut bigger = Vec::with_capacity((self.buf.len() + data.len()).max(8 * 1024) * 2);
+            bigger.extend_from_slice(&self.buf);
+            wipe(&mut self.buf);
+            self.buf = bigger;
+        }
         self.buf.extend_from_slice(data);
     }
 
@@ -136,8 +248,14 @@ impl FrameReader {
         let fds = (0..nfds)
             .map(|i| i32::from_be_bytes(body[2 + 4 * i..6 + 4 * i].try_into().unwrap()))
             .collect();
-        let payload = body[2 + 4 * nfds..].to_vec();
-        self.buf.drain(..4 + len);
+        let src = &body[2 + 4 * nfds..];
+        let mut payload = SecretBuf::with_capacity(src.len());
+        payload.extend_from_slice(src);
+        // Shift the rest down, then zero the vacated tail.
+        let rest = self.buf.len() - (4 + len);
+        self.buf.copy_within(4 + len.., 0);
+        self.buf[rest..].fill(0);
+        self.buf.truncate(rest);
         Ok(Some(Frame { kind, fds, payload }))
     }
 }
@@ -188,10 +306,10 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 
 /// Bounds-checked reader over a payload. Trailing bytes are ignored on purpose:
 /// newer senders may append fields.
-struct Cursor<'a>(&'a [u8]);
+pub(crate) struct Cursor<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.0.len() < n {
             return Err(bad("truncated handover frame"));
         }
@@ -199,11 +317,19 @@ impl<'a> Cursor<'a> {
         self.0 = rest;
         Ok(head)
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16> {
+    pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    /// A `u32`-length-prefixed byte string.
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
     }
     fn str(&mut self) -> Result<String> {
         let n = self.u16()? as usize;
@@ -277,6 +403,54 @@ mod tests {
         p.extend_from_slice(&0x01ffu16.to_be_bytes());
         p.extend_from_slice(&[0, 1, b'9', 0xAA, 0xBB]);
         assert_eq!(parse_hello(&p).unwrap(), (0x01ff, "9".to_owned()));
+    }
+
+    #[test]
+    fn conn_frames_roundtrip_and_interleave() {
+        let addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let state = b"\x01\x01\x00session-state".to_vec();
+        let mut stream = encode_frame(kind::HELLO, &[], &hello());
+        stream.extend_from_slice(&encode_conn_frame(42, Role::Tcp, addr, &state));
+        stream.extend(encode_frame(kind::DONE, &[], &[]));
+        for split in 0..stream.len() {
+            let mut r = FrameReader::default();
+            let mut frames = Vec::new();
+            for part in [&stream[..split], &stream[split..]] {
+                r.feed(part);
+                while let Some(f) = r.next_frame().unwrap() {
+                    frames.push(f);
+                }
+            }
+            assert!(!r.has_partial());
+            assert_eq!(frames.len(), 3, "split at {split}");
+            assert_eq!(frames[1].kind, kind::CONN);
+            assert_eq!(frames[1].fds, vec![42]);
+            let (role, a, s) = parse_conn(&frames[1].payload).unwrap().unwrap();
+            assert_eq!((role, a, s), (Role::Tcp, addr, &state[..]));
+            assert_eq!(frames[2].kind, kind::DONE);
+        }
+    }
+
+    #[test]
+    fn conn_payload_is_bounds_checked_and_extensible() {
+        let addr: SocketAddr = "[::1]:80".parse().unwrap();
+        let frame = encode_conn_frame(-1, Role::Redirect, addr, b"abc");
+        let payload = &frame[10..]; // length, kind, nfds, one fd slot
+        // Truncated anywhere: an error, never a panic.
+        for cut in 0..payload.len() {
+            assert!(parse_conn(&payload[..cut]).is_err(), "cut at {cut}");
+        }
+        // A newer sender's trailing fields are ignored.
+        let mut longer = payload.to_vec();
+        longer.extend_from_slice(b"future");
+        assert_eq!(
+            parse_conn(&longer).unwrap(),
+            Some((Role::Redirect, addr, &b"abc"[..]))
+        );
+        // An unknown role is skipped, not an error.
+        let mut unknown = payload.to_vec();
+        unknown[0] = 99;
+        assert_eq!(parse_conn(&unknown).unwrap(), None);
     }
 
     #[test]

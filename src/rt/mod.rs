@@ -341,7 +341,9 @@ impl Server {
     /// [`upgrade`](crate::upgrade) module). The server takes over the matching
     /// socket inherited from the process this one replaced instead of binding a
     /// new one, and hands its sockets over when `upgrade` starts a new process —
-    /// at which point it stops accepting, drains, and `run*` returns.
+    /// at which point it stops accepting, moves its open HTTP/1 connections to
+    /// the new process as they become idle ([`run`](Server::run) only; the
+    /// other runtimes drain them), and `run*` returns.
     #[cfg(all(unix, feature = "upgrade"))]
     pub fn upgrade(mut self, upgrade: crate::upgrade::Upgrade) -> Server {
         self.upgrade = Some(upgrade);
@@ -417,18 +419,24 @@ impl Server {
     pub fn run(self) -> Result<()> {
         let shutdown = self.shutdown.clone().unwrap_or_default();
         let run = self.begin_run(&shutdown);
-        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
+        let (listener, port) = run.tcp_with_port(TcpRole::Main, &self.addrs)?;
         let cfg = self.session_config();
         let tls_mode = self.tls_mode();
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
 
         if !self.http_addrs.is_empty() {
-            let http = run.tcp(TcpRole::Redirect, &self.http_addrs)?;
+            let (http, http_port) = run.tcp_with_port(TcpRole::Redirect, &self.http_addrs)?;
             let ctx = self.http_ctx();
             let redirect_limiter = Arc::clone(&limiter);
             let redirect_shutdown = shutdown.clone();
             std::thread::spawn(move || {
-                threadpool::run_http_redirect(http, ctx, redirect_limiter, redirect_shutdown)
+                threadpool::run_http_redirect(
+                    http,
+                    ctx,
+                    redirect_limiter,
+                    redirect_shutdown,
+                    http_port,
+                )
             });
         }
 
@@ -443,6 +451,7 @@ impl Server {
             limiter,
             self.ready_tx,
             shutdown,
+            port,
         );
         run.finish(result)
     }
@@ -540,6 +549,20 @@ enum TcpRole {
     Redirect,
 }
 
+#[cfg(all(
+    unix,
+    feature = "upgrade",
+    any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio")
+))]
+impl TcpRole {
+    fn upgrade_role(self) -> crate::upgrade::Role {
+        match self {
+            TcpRole::Main => crate::upgrade::Role::Tcp,
+            TcpRole::Redirect => crate::upgrade::Role::Redirect,
+        }
+    }
+}
+
 /// One `run*` call's binding and lifetime: with the `upgrade` feature it takes
 /// over inherited sockets and registers with the [`Upgrade`] handle; without
 /// it, it simply binds.
@@ -579,18 +602,32 @@ impl Server {
     feature = "h3"
 ))]
 impl Run {
-    #[cfg(any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio"))]
+    /// Bind (or take over) a TCP listener, for a runtime that does not move
+    /// open connections across upgrades: those handed over for it are closed.
+    #[cfg(any(feature = "rt-tokio", feature = "rt-mio"))]
     fn tcp(&self, role: TcpRole, addrs: &[std::net::SocketAddr]) -> Result<std::net::TcpListener> {
         #[cfg(all(unix, feature = "upgrade"))]
         if let Some(guard) = &self.guard {
-            let role = match role {
-                TcpRole::Main => crate::upgrade::Role::Tcp,
-                TcpRole::Redirect => crate::upgrade::Role::Redirect,
-            };
-            return guard.tcp_listener(role, addrs);
+            return Ok(guard.tcp_listener(role.upgrade_role(), addrs, false)?.0);
         }
         let _ = role;
         Ok(std::net::TcpListener::bind(addrs)?)
+    }
+
+    /// Bind (or take over) a TCP listener whose open connections move across
+    /// upgrades: also returns its handover port (with an upgrade handle).
+    #[cfg(feature = "rt-threadpool")]
+    fn tcp_with_port(
+        &self,
+        role: TcpRole,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<(std::net::TcpListener, Option<common::Port>)> {
+        #[cfg(all(unix, feature = "upgrade"))]
+        if let Some(guard) = &self.guard {
+            return guard.tcp_listener(role.upgrade_role(), addrs, true);
+        }
+        let _ = role;
+        Ok((std::net::TcpListener::bind(addrs)?, None))
     }
 
     #[cfg(feature = "h3")]

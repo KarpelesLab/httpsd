@@ -548,6 +548,51 @@ impl H1Conn {
     }
 }
 
+/// An [`H1Conn`]'s state at a quiescent point, for a live connection handover
+/// (see [`H1Conn::export_idle`]).
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct H1Idle {
+    /// Received plaintext not yet consumed: the start of the next request (a
+    /// pipelined or partially received one), or nothing.
+    pub(crate) input: Vec<u8>,
+    /// Whether `100 Continue` was already sent for the request in `input`.
+    pub(crate) interim_sent: bool,
+}
+
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+impl H1Conn {
+    /// Capture the connection between two requests — no request awaiting a
+    /// response, no response bytes queued or body being sent, not closing —
+    /// so another process can carry it on with [`import_idle`](Self::import_idle).
+    /// `None` when it is not at such a point. Input that is buffered but not
+    /// yet a complete request travels along; the engine re-parses it from the
+    /// start, so no parser state beyond the `100 Continue` flag is needed.
+    pub(crate) fn export_idle(&self) -> Option<H1Idle> {
+        if self.closed
+            || self.pending.is_some()
+            || self.body_stream.is_some()
+            || !self.outbuf.is_empty()
+        {
+            return None;
+        }
+        Some(H1Idle {
+            input: self.inbuf.clone(),
+            interim_sent: self.interim_sent,
+        })
+    }
+
+    /// Resume from an exported state on a freshly configured engine. Call
+    /// [`poll_request`](Self::poll_request) afterwards: the carried input may
+    /// already hold a complete request.
+    pub(crate) fn import_idle(&mut self, state: H1Idle) {
+        self.inbuf = state.input;
+        self.interim_sent = state.interim_sent;
+        self.head_scanned = 0;
+        self.chunk = None;
+    }
+}
+
 impl H1Conn {
     /// Send a handler-supplied head verbatim, then the body as-is, and close —
     /// see [`Response::with_raw_head`].

@@ -162,6 +162,15 @@ impl TlsAcceptor {
         Ok(TlsStream { conn })
     }
 
+    /// Rebuild an established connection exported by [`TlsStream::export`]
+    /// (typically in the process this one replaced), under this acceptor's
+    /// configuration. `state` holds the connection's keys.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    pub(crate) fn import(&self, state: &[u8]) -> Result<TlsStream> {
+        let conn = Connection::import_established(state, &self.config).map_err(tls_err)?;
+        Ok(TlsStream { conn })
+    }
+
     /// Build a fresh server [`QuicConfig`](purecrypto::quic::QuicConfig) for one
     /// HTTP/3 connection, advertising the `h3` ALPN. A new config (and freshly
     /// parsed signing key) is needed per connection because neither type is
@@ -359,6 +368,16 @@ impl TlsStream {
     /// The SNI host name the client sent, if any.
     pub fn server_name(&self) -> Option<String> {
         self.conn.peer_server_name().map(str::to_owned)
+    }
+
+    /// Snapshot the established connection for a live handover to another
+    /// process (see [`TlsAcceptor::import`]). Fails unless the handshake is
+    /// complete and the engine is quiescent: no partial record buffered, all
+    /// output popped, all plaintext received. The returned state holds the
+    /// traffic secrets; it is wiped on drop.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    pub(crate) fn export(&self) -> Result<purecrypto::tls::ExportedState> {
+        self.conn.export_established().map_err(tls_err)
     }
 
     /// Begin a clean shutdown (queues a `close_notify`).

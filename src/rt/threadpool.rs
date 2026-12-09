@@ -14,7 +14,7 @@ use std::thread;
 
 use crate::error::Result;
 use crate::rt::TlsMode;
-use crate::rt::common::{self, serve_blocking};
+use crate::rt::common::{self, Port, serve_blocking};
 use crate::rt::redirect::{self, HttpCtx};
 use crate::rt::shutdown::Shutdown;
 use crate::session::{Session, SessionConfig};
@@ -26,13 +26,24 @@ use crate::{acme::CertChoice, rt::route};
 struct Shared {
     cfg: SessionConfig,
     tls: TlsMode,
+    /// Seamless-upgrade connection handover for the listener, if any.
+    port: Option<Port>,
 }
 
-/// An accepted connection queued to a worker, paired with the per-IP slot guard
-/// that must live for the connection's whole lifetime.
-type Job = (TcpStream, common::PeerGuard);
+/// A connection queued to a worker, paired with the per-IP slot guard that must
+/// live for the connection's whole lifetime.
+enum Job {
+    /// Freshly accepted.
+    Accepted(TcpStream, common::PeerGuard),
+    /// Handed over, mid-session, by the process this one replaced.
+    #[cfg(all(unix, feature = "upgrade"))]
+    Adopted(crate::upgrade::Adopted, common::PeerGuard),
+}
 
 /// Run a blocking accept loop, dispatching connections to `workers` threads.
+/// With a handover `port`, the workers also serve connections handed over by
+/// the previous process, and hand theirs over when this one is replaced.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     listener: TcpListener,
     cfg: SessionConfig,
@@ -41,6 +52,7 @@ pub(crate) fn run(
     limiter: Arc<common::PeerLimiter>,
     ready: Option<Sender<()>>,
     shutdown: Shutdown,
+    port: Option<Port>,
 ) -> Result<()> {
     // On-demand ACME (TLS-ALPN-01) can self-deadlock with a single worker: the
     // worker that blocks issuing a certificate needs *another* worker to answer
@@ -53,7 +65,7 @@ pub(crate) fn run(
     } else {
         workers
     };
-    let shared = Arc::new(Shared { cfg, tls });
+    let shared = Arc::new(Shared { cfg, tls, port });
     // Bound the queue of accepted-but-unserved connections. Each queued stream
     // holds an open descriptor, so an unbounded queue lets a connection burst
     // exhaust the fd limit (which is exactly what melted the server once). The
@@ -71,6 +83,18 @@ pub(crate) fn run(
         let rx = Arc::clone(&rx);
         let shared = Arc::clone(&shared);
         workers_handles.push(thread::spawn(move || worker_loop(rx, shared)));
+    }
+
+    // Connections handed over by the previous process join the same queue.
+    #[cfg(all(unix, feature = "upgrade"))]
+    if let Some(port) = &shared.port {
+        let tx = tx.clone();
+        let limiter = Arc::clone(&limiter);
+        port.attach(Arc::new(move |adopted: crate::upgrade::Adopted| {
+            let ip = adopted.stream.peer_addr().ok().map(|a| a.ip());
+            let guard = limiter.admit_always(ip);
+            let _ = tx.send(Job::Adopted(adopted, guard));
+        }));
     }
 
     // A shutdown-aware accept loop needs a non-blocking listener so the loop can
@@ -106,7 +130,7 @@ pub(crate) fn run(
                     Some(g) => g,
                     None => continue,
                 };
-                if tx.send((stream, guard)).is_err() {
+                if tx.send(Job::Accepted(stream, guard)).is_err() {
                     break;
                 }
             }
@@ -123,7 +147,13 @@ pub(crate) fn run(
 
     // Draining: close the job channel so workers finish their queued and
     // in-flight connections and then exit as the channel empties. Each
-    // connection self-terminates within `IO_TIMEOUT`, so the join is bounded.
+    // connection self-terminates within `IO_TIMEOUT` (or, during an upgrade,
+    // is handed over at its next idle point), so the join is bounded. The
+    // handover sink holds a sender too: release it first.
+    #[cfg(all(unix, feature = "upgrade"))]
+    if let Some(port) = &shared.port {
+        port.detach();
+    }
     drop(tx);
     for h in workers_handles {
         let _ = h.join();
@@ -140,18 +170,19 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>) {
             };
             lock.recv()
         };
-        let Ok((stream, guard)) = received else {
+        let Ok(job) = received else {
             return;
         };
-        // Hold the per-IP slot for the whole connection: keep `guard` alive
-        // across `catch_unwind` and drop it (releasing the slot) only after the
-        // handler returns — even if it panics.
-        let _guard = guard;
         // Isolate each connection: a panic while serving one client must not
         // kill the worker thread, which would permanently shrink the pool and,
-        // once every worker died, wedge the whole server.
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(stream, &shared)));
+        // once every worker died, wedge the whole server. The per-IP slot guard
+        // lives for the whole connection: it is dropped (releasing the slot)
+        // only after the handler returns — even if it panics.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+            Job::Accepted(stream, _guard) => handle(stream, &shared),
+            #[cfg(all(unix, feature = "upgrade"))]
+            Job::Adopted(adopted, _guard) => handle_adopted(adopted, &shared),
+        }));
         match result {
             Ok(Ok(())) => {}
             Ok(Err(e)) if cfg!(debug_assertions) => {
@@ -167,10 +198,11 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> Result<()> {
     stream.set_nodelay(true).ok();
     common::apply_timeouts(&stream);
 
+    let port = shared.port.as_ref();
     match &shared.tls {
         TlsMode::Plain => {
             let mut session = Session::plain(shared.cfg.clone());
-            serve_blocking(&mut stream, &mut session)
+            serve_blocking(&mut stream, &mut session, port)
         }
         #[cfg(feature = "tls")]
         TlsMode::Static(reloadable) => {
@@ -179,11 +211,55 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> Result<()> {
             let acc = reloadable.current();
             let tls = acc.accept()?;
             let mut session = Session::tls(shared.cfg.clone(), tls);
-            serve_blocking(&mut stream, &mut session)
+            serve_blocking(&mut stream, &mut session, port)
         }
         #[cfg(feature = "acme")]
         TlsMode::Acme(mgr) => handle_acme(stream, shared, mgr),
     }
+}
+
+/// Serve a connection handed over by the previous process: rebuild its session
+/// (TLS under the matching certificate) and carry on where it stopped. On any
+/// mismatch the connection is closed — the client sees an idle keep-alive
+/// connection close, which it handles by reconnecting.
+#[cfg(all(unix, feature = "upgrade"))]
+fn handle_adopted(adopted: crate::upgrade::Adopted, shared: &Shared) -> Result<()> {
+    use crate::error::Error;
+    let mut stream = adopted.stream;
+    let _ = stream.set_nonblocking(false);
+    stream.set_nodelay(true).ok();
+    common::apply_timeouts(&stream);
+    let state = Session::decode_state(&adopted.state)?;
+    let cfg = shared.cfg.clone();
+    let mut session = match (&shared.tls, state.tls) {
+        (TlsMode::Plain, None) => Session::import_plain(cfg, state.engine),
+        #[cfg(feature = "tls")]
+        (TlsMode::Static(reloadable), Some(tls)) => {
+            let tls = reloadable.current().import(tls)?;
+            Session::import_tls(cfg, tls, state.engine)
+        }
+        #[cfg(feature = "acme")]
+        (TlsMode::Acme(mgr), Some(tls)) => {
+            // Import once to learn the SNI, then under that host's identity
+            // (from the cache or disk; never issuing here).
+            let sni = mgr.self_signed().import(tls)?.server_name();
+            let loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            let acceptor = match mgr.choose_cached(sni.as_deref(), loopback) {
+                CertChoice::Serve(acceptor) => acceptor,
+                CertChoice::Reject => return Ok(()),
+            };
+            Session::import_tls(cfg, acceptor.import(tls)?, state.engine)
+        }
+        _ => {
+            return Err(Error::Upgrade(
+                "a handed-over connection does not match this server's TLS mode".into(),
+            ));
+        }
+    };
+    common::serve_resumed(&mut stream, &mut session, shared.port.as_ref())
 }
 
 #[cfg(feature = "acme")]
@@ -210,7 +286,12 @@ fn handle_acme(
     };
     let tls = acceptor.accept()?;
     let mut session = Session::tls(shared.cfg.clone(), tls);
-    crate::rt::common::serve_blocking_prefed(&mut stream, &mut session, &initial)
+    crate::rt::common::serve_blocking_prefed(
+        &mut stream,
+        &mut session,
+        &initial,
+        shared.port.as_ref(),
+    )
 }
 
 /// Accept loop for the plain-HTTP listener (redirects + ACME HTTP-01). It spawns
@@ -221,12 +302,40 @@ pub(crate) fn run_http_redirect(
     ctx: HttpCtx,
     limiter: Arc<common::PeerLimiter>,
     shutdown: Shutdown,
+    port: Option<Port>,
 ) {
     /// Maximum redirect connections served concurrently; excess is shed.
     const MAX_INFLIGHT: usize = 256;
 
     let ctx = Arc::new(ctx);
     let inflight = Arc::new(AtomicUsize::new(0));
+    let port = port.map(Arc::new);
+
+    // Connections handed over by the previous process each get a thread too
+    // (counted, but never shed: they were already admitted).
+    #[cfg(all(unix, feature = "upgrade"))]
+    if let Some(p) = &port {
+        let ctx = Arc::clone(&ctx);
+        let inflight = Arc::clone(&inflight);
+        let limiter = Arc::clone(&limiter);
+        let thread_port = Arc::clone(p);
+        p.attach(Arc::new(move |adopted: crate::upgrade::Adopted| {
+            let guard = limiter.admit_always(adopted.stream.peer_addr().ok().map(|a| a.ip()));
+            inflight.fetch_add(1, Ordering::Relaxed);
+            let ctx = Arc::clone(&ctx);
+            let inflight = Arc::clone(&inflight);
+            let port = Arc::clone(&thread_port);
+            thread::spawn(move || {
+                let _guard = guard;
+                if let Err(e) = redirect::serve_adopted(adopted, &ctx, Some(&port))
+                    && cfg!(debug_assertions)
+                {
+                    eprintln!("httpsd: http connection ended: {e}");
+                }
+                inflight.fetch_sub(1, Ordering::Relaxed);
+            });
+        }));
+    }
     // Non-blocking so the loop can re-check the shutdown flag rather than
     // parking in `accept()`. Accepted streams do not inherit the flag, so the
     // per-connection serving stays blocking.
@@ -235,8 +344,13 @@ pub(crate) fn run_http_redirect(
     }
     loop {
         if shutdown.is_triggered() {
-            // Redirect connections are sub-second; we simply stop accepting and
-            // let this thread end (it is not joined by the caller).
+            // Redirect connections are sub-second (or, idle between requests,
+            // handed over during an upgrade); we simply stop accepting and let
+            // this thread end (it is not joined by the caller).
+            #[cfg(all(unix, feature = "upgrade"))]
+            if let Some(port) = &port {
+                port.detach();
+            }
             break;
         }
         match listener.accept() {
@@ -259,10 +373,11 @@ pub(crate) fn run_http_redirect(
                 }
                 let ctx = Arc::clone(&ctx);
                 let inflight = Arc::clone(&inflight);
+                let port = port.clone();
                 thread::spawn(move || {
                     // Hold the per-IP slot until the redirect finishes.
                     let _guard = guard;
-                    if let Err(e) = redirect::serve(&mut stream, &ctx)
+                    if let Err(e) = redirect::serve(&mut stream, &ctx, port.as_deref())
                         && cfg!(debug_assertions)
                     {
                         eprintln!("httpsd: http connection ended: {e}");
