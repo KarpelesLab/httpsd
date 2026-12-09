@@ -6,6 +6,12 @@
 //! immediately; the loop tracks `WRITABLE` interest only while that buffer is
 //! non-empty. The protocol/TLS/compression logic is identical to the other
 //! runtimes.
+//!
+//! Seamless upgrades: with a handover port, a shutdown triggered by the upgrade
+//! wakes the loop at once; it stops accepting and hands every connection over
+//! at its next quiescent point (checked after each event while draining).
+//! Connections handed over by the previous process arrive through the same
+//! [`Waker`] and join the loop as established sessions.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -16,6 +22,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::error::{Error, Result};
+use crate::rt::LoopPort as Port;
 use crate::rt::common::{self, IO_TIMEOUT, MIN_PROGRESS, READ_BUF};
 use crate::rt::shutdown::Shutdown;
 use crate::session::{Session, SessionConfig};
@@ -24,7 +31,8 @@ use crate::session::{Session, SessionConfig};
 use crate::tls::ReloadableAcceptor;
 
 const LISTENER: Token = Token(0);
-/// Token of the [`Waker`] stream-body producers use to wake the loop.
+/// Token of the [`Waker`] stream-body producers (and the shutdown / handover
+/// hooks) use to wake the loop.
 const WAKER: Token = Token(usize::MAX);
 
 /// Wakes the event loop for connections whose stream body has new data.
@@ -32,6 +40,9 @@ struct Wakeups {
     waker: Waker,
     /// Connections to service on the next [`WAKER`] event.
     pending: Mutex<Vec<Token>>,
+    /// Connections handed over by the previous process, to adopt.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    adopted: Mutex<Vec<crate::upgrade::Adopted>>,
 }
 
 impl Wakeups {
@@ -45,6 +56,20 @@ impl Wakeups {
 
     fn take(&self) -> Vec<Token> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    fn adopt(&self, adopted: crate::upgrade::Adopted) {
+        self.adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(adopted);
+        let _ = self.waker.wake();
+    }
+
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    fn take_adopted(&self) -> Vec<crate::upgrade::Adopted> {
+        std::mem::take(&mut *self.adopted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -79,6 +104,19 @@ struct Conn {
 }
 
 impl Conn {
+    fn new(stream: TcpStream, session: Session, guard: common::PeerGuard) -> Conn {
+        Conn {
+            stream,
+            session,
+            out: Vec::new(),
+            out_pos: 0,
+            read_closed: false,
+            progress_since: Instant::now(),
+            progress_bytes: 0,
+            _peer_guard: guard,
+        }
+    }
+
     /// Record `n` freshly read bytes, advancing the progress window when the
     /// throughput floor is met. Returns nothing; eviction is decided by the
     /// periodic sweep against [`Self::progress_since`].
@@ -145,15 +183,38 @@ impl Conn {
     fn is_done(&self) -> bool {
         !self.pending_out() && (self.session.wants_close() || self.read_closed)
     }
+
+    /// Hand the connection over to the new process if it is at a quiescent
+    /// point: nothing left to write, the session idle between requests. On
+    /// `true` the new process owns it: drop it without writing again.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    fn hand_off(&self, port: &Port) -> bool {
+        use std::os::fd::AsFd;
+        if self.pending_out() || self.read_closed {
+            return false;
+        }
+        let Some(state) = self.session.export_state() else {
+            return false;
+        };
+        // The handover takes a std socket; lend it a duplicate descriptor.
+        let Ok(fd) = self.stream.as_fd().try_clone_to_owned() else {
+            return false;
+        };
+        port.hand_off(&std::net::TcpStream::from(fd), &state)
+    }
 }
 
-/// Bind and serve on a single-thread mio event loop until a fatal error.
+/// Bind and serve on a single-thread mio event loop until a fatal error (or a
+/// shutdown). With a handover `port`, the loop also serves connections handed
+/// over by the previous process, and hands its own over when this one is
+/// replaced.
 pub(crate) fn run(
     listener: std::net::TcpListener,
     cfg: SessionConfig,
     limiter: Arc<common::PeerLimiter>,
     #[cfg(feature = "tls")] tls: Option<ReloadableAcceptor>,
     shutdown: Shutdown,
+    port: Option<Port>,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     let mut listener = TcpListener::from_std(listener);
@@ -164,7 +225,26 @@ pub(crate) fn run(
     let wakeups = Arc::new(Wakeups {
         waker: Waker::new(poll.registry(), WAKER)?,
         pending: Mutex::new(Vec::new()),
+        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        adopted: Mutex::new(Vec::new()),
     });
+    // React to a shutdown (or an upgrade taking over) at once rather than at
+    // the next sweep: the loop re-checks the flag on every wakeup.
+    let _shutdown_hook = {
+        let wakeups = Arc::clone(&wakeups);
+        shutdown.on_trigger(move || {
+            let _ = wakeups.waker.wake();
+        })
+    };
+    // Connections handed over by the previous process arrive on its thread:
+    // queue them and wake the loop to adopt them.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    if let Some(port) = &port {
+        let wakeups = Arc::clone(&wakeups);
+        port.attach(Arc::new(move |adopted| wakeups.adopt(adopted)));
+    }
+    #[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+    let _ = port;
     let mut events = Events::with_capacity(1024);
     let mut conns: HashMap<Token, Conn> = HashMap::new();
     let mut next_token = 1usize;
@@ -185,6 +265,23 @@ pub(crate) fn run(
         // set a grace deadline, and return once no connections remain.
         if shutdown.is_triggered() && drain_deadline.is_none() {
             drain_deadline = Some(Instant::now() + common::SHUTDOWN_GRACE);
+            // No more handed-over connections: later ones are closed.
+            #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+            if let Some(port) = &port {
+                port.detach();
+                // Some may have been queued just before.
+                adopt_queued(
+                    &poll,
+                    &cfg,
+                    &limiter,
+                    #[cfg(feature = "tls")]
+                    &tls,
+                    &wakeups,
+                    &mut conns,
+                    &mut next_token,
+                );
+                migrate(&poll, &mut conns, port);
+            }
         }
         if let Some(deadline) = drain_deadline
             && (conns.is_empty() || Instant::now() >= deadline)
@@ -258,9 +355,29 @@ pub(crate) fn run(
                     for token in wakeups.take() {
                         handle_conn(token, false, &poll, &mut conns);
                     }
+                    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+                    adopt_queued(
+                        &poll,
+                        &cfg,
+                        &limiter,
+                        #[cfg(feature = "tls")]
+                        &tls,
+                        &wakeups,
+                        &mut conns,
+                        &mut next_token,
+                    );
                 }
                 token => handle_conn(token, event.is_readable(), &poll, &mut conns),
             }
+        }
+
+        // While draining for an upgrade, hand over every connection that has
+        // reached a quiescent point (or close them all once an exec handover
+        // runs out of time). Busy ones are retried after their next event;
+        // the drain clamp above wakes the loop for the deadline.
+        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        if draining && let Some(port) = &port {
+            migrate(&poll, &mut conns, port);
         }
 
         let now = Instant::now();
@@ -269,6 +386,114 @@ pub(crate) fn run(
             next_sweep = now + SWEEP_INTERVAL;
         }
     }
+}
+
+/// Upgrade in progress: hand over the connections that can go now, or close
+/// them all when an exec handover's deadline has passed.
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+fn migrate(poll: &Poll, conns: &mut HashMap<Token, Conn>, port: &Port) {
+    use crate::upgrade::Migration;
+    let gone: Vec<Token> = match port.status() {
+        Migration::Serve => return,
+        Migration::Close => conns.keys().copied().collect(),
+        Migration::HandOff => conns
+            .iter()
+            .filter(|(_, c)| c.hand_off(port))
+            .map(|(t, _)| *t)
+            .collect(),
+    };
+    for token in gone {
+        if let Some(mut conn) = conns.remove(&token) {
+            // Deregister while our descriptor is still open: the socket lives
+            // on in the new process, and its epoll entry would outlive ours.
+            let _ = poll.registry().deregister(&mut conn.stream);
+        }
+    }
+}
+
+/// Adopt the connections handed over by the previous process that are
+/// waiting: rebuild each session and let it carry on in this loop.
+#[allow(clippy::too_many_arguments)]
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+fn adopt_queued(
+    poll: &Poll,
+    cfg: &SessionConfig,
+    limiter: &Arc<common::PeerLimiter>,
+    #[cfg(feature = "tls")] tls: &Option<ReloadableAcceptor>,
+    wakeups: &Arc<Wakeups>,
+    conns: &mut HashMap<Token, Conn>,
+    next_token: &mut usize,
+) {
+    for adopted in wakeups.take_adopted() {
+        let std_stream = adopted.stream;
+        // Already admitted by the previous process: counted, never shed.
+        let guard = limiter.admit_always(std_stream.peer_addr().ok().map(|a| a.ip()));
+        if std_stream.set_nonblocking(true).is_err() {
+            continue;
+        }
+        let mut session = match import_session(
+            cfg,
+            #[cfg(feature = "tls")]
+            tls,
+            &adopted.state,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if cfg!(debug_assertions) {
+                    eprintln!("httpsd: handed-over connection refused: {e}");
+                }
+                continue;
+            }
+        };
+        let mut stream = TcpStream::from_std(std_stream);
+        stream.set_nodelay(true).ok();
+        let token = Token(*next_token);
+        *next_token += 1;
+        session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
+        {
+            let wakeups = Arc::clone(wakeups);
+            session.set_waker(move || wakeups.wake(token));
+        }
+        // Serve whatever complete request it carried along.
+        session.resume();
+        if poll
+            .registry()
+            .register(&mut stream, token, Interest::READABLE)
+            .is_err()
+        {
+            continue;
+        }
+        conns.insert(token, Conn::new(stream, session, guard));
+        // Flush the resumed output and read anything already waiting.
+        handle_conn(token, true, poll, conns);
+    }
+}
+
+/// Rebuild the session of a connection handed over by the previous process,
+/// under this server's TLS mode (which must match the connection's).
+#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+fn import_session(
+    cfg: &SessionConfig,
+    #[cfg(feature = "tls")] tls: &Option<ReloadableAcceptor>,
+    state: &[u8],
+) -> Result<Session> {
+    let state = Session::decode_state(state)?;
+    #[cfg(feature = "tls")]
+    match (tls, state.tls) {
+        (None, None) => return Ok(Session::import_plain(cfg.clone(), state.engine)),
+        (Some(acceptor), Some(tls)) => {
+            let tls = acceptor.current().import(tls)?;
+            return Ok(Session::import_tls(cfg.clone(), tls, state.engine));
+        }
+        _ => {}
+    }
+    #[cfg(not(feature = "tls"))]
+    if state.tls.is_none() {
+        return Ok(Session::import_plain(cfg.clone(), state.engine));
+    }
+    Err(Error::Upgrade(
+        "a handed-over connection does not match this server's TLS mode".into(),
+    ))
 }
 
 /// Evict connections that have failed the minimum-throughput rule (idle or
@@ -351,19 +576,7 @@ fn accept_ready(
                 {
                     continue;
                 }
-                conns.insert(
-                    token,
-                    Conn {
-                        stream,
-                        session,
-                        out: Vec::new(),
-                        out_pos: 0,
-                        read_closed: false,
-                        progress_since: Instant::now(),
-                        progress_bytes: 0,
-                        _peer_guard: guard,
-                    },
-                );
+                conns.insert(token, Conn::new(stream, session, guard));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,

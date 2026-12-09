@@ -342,8 +342,8 @@ impl Server {
     /// socket inherited from the process this one replaced instead of binding a
     /// new one, and hands its sockets over when `upgrade` starts a new process —
     /// at which point it stops accepting, moves its open HTTP/1 connections to
-    /// the new process as they become idle ([`run`](Server::run) only; the
-    /// other runtimes drain them), and `run*` returns.
+    /// the new process as they become idle (every TCP runtime; HTTP/2 ones
+    /// are finished), and `run*` returns.
     #[cfg(all(unix, feature = "upgrade"))]
     pub fn upgrade(mut self, upgrade: crate::upgrade::Upgrade) -> Server {
         self.upgrade = Some(upgrade);
@@ -464,7 +464,7 @@ impl Server {
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
         let shutdown = self.shutdown.clone().unwrap_or_default();
         let run = self.begin_run(&shutdown);
-        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
+        let (listener, port) = run.tcp_loop(TcpRole::Main, &self.addrs)?;
         let result = tokio::run(
             listener,
             cfg,
@@ -472,6 +472,7 @@ impl Server {
             #[cfg(feature = "tls")]
             self.tls,
             shutdown,
+            port,
         )
         .await;
         // An exec handover blocks here until the exec replaces the process;
@@ -489,7 +490,7 @@ impl Server {
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
         let shutdown = self.shutdown.clone().unwrap_or_default();
         let run = self.begin_run(&shutdown);
-        let listener = run.tcp(TcpRole::Main, &self.addrs)?;
+        let (listener, port) = run.tcp_loop(TcpRole::Main, &self.addrs)?;
         let result = mio::run(
             listener,
             cfg,
@@ -497,6 +498,7 @@ impl Server {
             #[cfg(feature = "tls")]
             self.tls,
             shutdown,
+            port,
         );
         run.finish(result)
     }
@@ -563,6 +565,23 @@ impl TcpRole {
     }
 }
 
+/// The connection-handover port of the event-loop runtimes (tokio, mio). Open
+/// connections move across upgrades where sessions can be exported, which the
+/// session layer currently builds along with `rt-threadpool`; elsewhere there
+/// is never a port.
+#[cfg(all(
+    unix,
+    feature = "upgrade",
+    feature = "rt-threadpool",
+    any(feature = "rt-tokio", feature = "rt-mio")
+))]
+pub(crate) type LoopPort = crate::upgrade::ConnPort;
+#[cfg(all(
+    any(feature = "rt-tokio", feature = "rt-mio"),
+    not(all(unix, feature = "upgrade", feature = "rt-threadpool"))
+))]
+pub(crate) type LoopPort = std::convert::Infallible;
+
 /// One `run*` call's binding and lifetime: with the `upgrade` feature it takes
 /// over inherited sockets and registers with the [`Upgrade`] handle; without
 /// it, it simply binds.
@@ -602,16 +621,28 @@ impl Server {
     feature = "h3"
 ))]
 impl Run {
-    /// Bind (or take over) a TCP listener, for a runtime that does not move
-    /// open connections across upgrades: those handed over for it are closed.
+    /// Bind (or take over) a TCP listener for an event-loop runtime (tokio,
+    /// mio), with its handover port where open connections can move across
+    /// upgrades; otherwise those handed over for it are closed.
     #[cfg(any(feature = "rt-tokio", feature = "rt-mio"))]
-    fn tcp(&self, role: TcpRole, addrs: &[std::net::SocketAddr]) -> Result<std::net::TcpListener> {
-        #[cfg(all(unix, feature = "upgrade"))]
+    fn tcp_loop(
+        &self,
+        role: TcpRole,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<(std::net::TcpListener, Option<LoopPort>)> {
+        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
         if let Some(guard) = &self.guard {
-            return Ok(guard.tcp_listener(role.upgrade_role(), addrs, false)?.0);
+            return guard.tcp_listener(role.upgrade_role(), addrs, true);
+        }
+        #[cfg(all(unix, feature = "upgrade", not(feature = "rt-threadpool")))]
+        if let Some(guard) = &self.guard {
+            return Ok((
+                guard.tcp_listener(role.upgrade_role(), addrs, false)?.0,
+                None,
+            ));
         }
         let _ = role;
-        Ok(std::net::TcpListener::bind(addrs)?)
+        Ok((std::net::TcpListener::bind(addrs)?, None))
     }
 
     /// Bind (or take over) a TCP listener whose open connections move across

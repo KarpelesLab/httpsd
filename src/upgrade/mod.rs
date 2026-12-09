@@ -1280,6 +1280,21 @@ fn write_state_file(listeners: &[Listener], conns: &[Conn]) -> Result<File> {
     Ok(file)
 }
 
+// Used by the tokio runtime, whose connection tasks wake up for the
+// migration deadline instead of polling `status`.
+#[cfg(feature = "rt-tokio")]
+#[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+impl ConnPort {
+    /// When the connection handover in progress (if any) gives up on busy
+    /// connections (`status` then turns from `HandOff` to `Close` or `Serve`).
+    pub(crate) fn migration_deadline(&self) -> Option<Instant> {
+        if !self.upgrade.inner.migrating.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.upgrade.lock().migrate.as_ref().map(|m| m.deadline)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
