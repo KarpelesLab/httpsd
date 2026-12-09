@@ -158,67 +158,7 @@ pub(crate) fn run(
     for h in workers_handles {
         let _ = h.join();
     }
-    // During an upgrade, the run must also cover the redirect listener's
-    // connections (which live on their own threads): returning ends the run,
-    // and an exec then replaces the process under them.
-    #[cfg(all(unix, feature = "upgrade"))]
-    if let Some(port) = &shared.port {
-        redirect_drain::wait(&limiter, port);
-    }
     Ok(())
-}
-
-/// Lets the main accept loop wait for its sibling redirect listener's
-/// connections during an upgrade.
-///
-/// The two loops of one [`Server::run`](crate::Server::run) share nothing but
-/// their per-IP limiter, so the redirect loop registers its in-flight counter
-/// under that limiter's identity. A [`Weak`](std::sync::Weak) reference keeps
-/// the allocation (hence the identity) from being reused while registered.
-#[cfg(all(unix, feature = "upgrade"))]
-mod redirect_drain {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, Weak};
-    use std::time::Duration;
-
-    use crate::rt::common::{PeerLimiter, Port};
-    use crate::upgrade::Migration;
-
-    type Entry = (Weak<PeerLimiter>, Arc<AtomicUsize>);
-
-    static INFLIGHT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-
-    /// How often the wait re-checks the counters.
-    const POLL: Duration = Duration::from_millis(10);
-
-    fn entries() -> std::sync::MutexGuard<'static, Vec<Entry>> {
-        INFLIGHT.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Register a redirect loop's in-flight counter (dropping stale entries).
-    pub(super) fn register(limiter: &Arc<PeerLimiter>, inflight: &Arc<AtomicUsize>) {
-        let mut entries = entries();
-        entries.retain(|(l, _)| l.strong_count() > 0);
-        entries.push((Arc::downgrade(limiter), Arc::clone(inflight)));
-    }
-
-    /// While connections are being handed over, wait for the redirect
-    /// connections sharing `limiter` to be handed over or finished. Bounded by
-    /// the migration deadline: past it an exec handover closes them at their
-    /// next tick, and a spawn handover leaves them to finish here.
-    pub(super) fn wait(limiter: &Arc<PeerLimiter>, port: &Port) {
-        let weak = Arc::downgrade(limiter);
-        let counters: Vec<Arc<AtomicUsize>> = entries()
-            .iter()
-            .filter(|(l, _)| l.ptr_eq(&weak))
-            .map(|(_, c)| Arc::clone(c))
-            .collect();
-        while counters.iter().any(|c| c.load(Ordering::Acquire) > 0)
-            && port.status() != Migration::Serve
-        {
-            std::thread::sleep(POLL);
-        }
-    }
 }
 
 fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>) {
@@ -354,9 +294,28 @@ fn handle_acme(
     )
 }
 
+/// While connections are being handed over, wait for the redirect listener's
+/// in-flight connections to be handed over or finished. Bounded by the
+/// migration deadline: past it an exec handover closes them at their next
+/// tick, and a spawn handover leaves them to finish on their own threads.
+/// Returns at once when no upgrade is in progress (a plain shutdown).
+#[cfg(all(unix, feature = "upgrade"))]
+fn drain_redirects(inflight: &AtomicUsize, port: &Port) {
+    /// How often the wait re-checks the counter.
+    const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+    while inflight.load(Ordering::Acquire) > 0 && port.status() != crate::upgrade::Migration::Serve
+    {
+        thread::sleep(POLL);
+    }
+}
+
 /// Accept loop for the plain-HTTP listener (redirects + ACME HTTP-01). It spawns
 /// a thread per connection — these are short-lived (read a request, reply, close)
 /// — but caps how many run at once so a flood can't spawn unbounded threads.
+///
+/// Returns once `shutdown` triggers; during an upgrade, only after its
+/// in-flight connections were handed over or finished (see
+/// [`drain_redirects`]). The caller joins it before ending its run.
 pub(crate) fn run_http_redirect(
     listener: TcpListener,
     ctx: HttpCtx,
@@ -370,10 +329,6 @@ pub(crate) fn run_http_redirect(
     let ctx = Arc::new(ctx);
     let inflight = Arc::new(AtomicUsize::new(0));
     let port = port.map(Arc::new);
-    #[cfg(all(unix, feature = "upgrade"))]
-    if port.is_some() {
-        redirect_drain::register(&limiter, &inflight);
-    }
 
     // Connections handed over by the previous process each get a thread too
     // (counted, but never shed: they were already admitted).
@@ -396,7 +351,7 @@ pub(crate) fn run_http_redirect(
                 {
                     eprintln!("httpsd: http connection ended: {e}");
                 }
-                // Release: publishes the handover (if any) to `redirect_drain`.
+                // Release: publishes the handover (if any) to the drain below.
                 inflight.fetch_sub(1, Ordering::Release);
             });
         }));
@@ -410,13 +365,13 @@ pub(crate) fn run_http_redirect(
     loop {
         if shutdown.is_triggered() {
             // Redirect connections are sub-second (or, idle between requests,
-            // handed over during an upgrade); we simply stop accepting and let
-            // this thread end (it is not joined by the caller). During an
-            // upgrade the main accept loop waits for the in-flight ones (see
-            // `redirect_drain`), so an exec cannot cut them.
+            // handed over during an upgrade); we simply stop accepting. During
+            // an upgrade, wait for the in-flight ones too: the caller joins
+            // this loop before ending the run, so an exec cannot cut them.
             #[cfg(all(unix, feature = "upgrade"))]
             if let Some(port) = &port {
                 port.detach();
+                drain_redirects(&inflight, port);
             }
             break;
         }

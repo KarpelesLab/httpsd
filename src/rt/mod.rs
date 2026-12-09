@@ -424,12 +424,14 @@ impl Server {
         let tls_mode = self.tls_mode();
         let limiter = common::PeerLimiter::new(self.max_conns_per_ip);
 
-        if !self.http_addrs.is_empty() {
+        let redirect = if self.http_addrs.is_empty() {
+            None
+        } else {
             let (http, http_port) = run.tcp_with_port(TcpRole::Redirect, &self.http_addrs)?;
             let ctx = self.http_ctx();
             let redirect_limiter = Arc::clone(&limiter);
             let redirect_shutdown = shutdown.clone();
-            std::thread::spawn(move || {
+            Some(std::thread::spawn(move || {
                 threadpool::run_http_redirect(
                     http,
                     ctx,
@@ -437,8 +439,8 @@ impl Server {
                     redirect_shutdown,
                     http_port,
                 )
-            });
-        }
+            }))
+        };
 
         // Both the main listener and (if any) the redirect listener are now
         // bound; the readiness signal is emitted inside `threadpool::run` right
@@ -453,6 +455,14 @@ impl Server {
             shutdown,
             port,
         );
+        // The redirect loop stops on the same shutdown signal (within one
+        // accept poll); during an upgrade it returns only once its
+        // connections were handed over or finished, so the run (and an exec)
+        // waits for them. If the main loop failed, the shutdown may never
+        // come: leave the redirect loop running, as before.
+        if let (Ok(()), Some(redirect)) = (&result, redirect) {
+            let _ = redirect.join();
+        }
         run.finish(result)
     }
 
