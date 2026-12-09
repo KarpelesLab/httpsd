@@ -844,6 +844,48 @@ mod handover_tests {
         assert!(server.export_state().is_some());
     }
 
+    /// An ACME TLS-ALPN-01 validation connection (`acme-tls/1`) is never
+    /// handed over, even when it is otherwise idle: its challenge certificate
+    /// only exists in this process.
+    #[cfg(feature = "acme")]
+    #[test]
+    fn acme_tls_alpn_sessions_are_not_exported() {
+        use crate::tls::TlsAcceptor;
+        use purecrypto::rng::OsRng;
+        use purecrypto::tls::{Config, Connection};
+
+        let acceptor = TlsAcceptor::acme_challenge("localhost", &[7; 32]).unwrap();
+        let mut server = Session::tls(echo("s"), acceptor.accept().unwrap());
+        let client_cfg = Config::builder()
+            .rng(Arc::new(OsRng))
+            .tls_only()
+            .verify_certificates(false)
+            .server_name("localhost")
+            .alpn(vec![b"acme-tls/1".to_vec()])
+            .build();
+        let mut client = Connection::client(&client_cfg).unwrap();
+        for _ in 0..32 {
+            let to_server = client.pop().unwrap_or_default();
+            if !to_server.is_empty() {
+                server.received(&to_server).unwrap();
+            }
+            let to_client = server.to_send().unwrap();
+            if !to_client.is_empty() {
+                client.feed(&to_client).unwrap();
+            }
+            if client.is_handshake_complete() && !server.handshaking() {
+                break;
+            }
+        }
+        assert!(client.is_handshake_complete());
+        assert_eq!(client.alpn_selected(), Some(&b"acme-tls/1"[..]));
+        // Established, nothing buffered, an (idle) engine selected: anything
+        // else would be exported at this point.
+        let _ = server.to_send().unwrap();
+        assert!(server.engine.is_some());
+        assert!(server.export_state().is_none());
+    }
+
     /// A tiny HTTP/2-over-TLS client driving sessions in memory.
     #[cfg(feature = "h2")]
     struct H2Client {
