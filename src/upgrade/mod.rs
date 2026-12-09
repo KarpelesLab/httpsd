@@ -35,24 +35,36 @@
 //!
 //! * [`spawn_with`](Upgrade::spawn_with) — **alongside**. The new process gets a
 //!   Unix socket to the old one; the descriptors travel over it. Once the new
-//!   process reports it is serving, the old one stops accepting, hands over
-//!   its connections as they become idle, finishes the rest and its `run*`
-//!   calls return. If the new process fails to start or never reports ready,
-//!   the old one simply carries on serving: a bad binary never takes the
-//!   service down. The PID changes.
+//!   process reports it is serving, it is on [probation](Upgrade::set_probation)
+//!   (10 s by default): the old process stops accepting — the new one takes
+//!   the new connections — but keeps serving its open connections and keeps
+//!   its sockets. If the new process fails meanwhile (it exits, gives up, or
+//!   a [health check](Upgrade::set_health_check) fails), it is stopped and
+//!   the old process resumes accepting at once: the upgrade is **rolled
+//!   back** and `spawn_with` returns an error, so a crashing binary takes the
+//!   service down for no longer than it takes to notice. Past the probation
+//!   the old process hands over its connections as they become idle,
+//!   finishes the rest and its `run*` calls return. If the new process fails
+//!   to start or never reports ready, the old one simply carries on serving.
+//!   The PID changes.
 //! * [`exec_with`](Upgrade::exec_with) — **in place**. The old process stops
 //!   accepting (the sockets stay open, so new connections wait in the kernel
 //!   backlog), collects its connections as they become idle, writes the
 //!   handover state to an anonymous file and `exec`s the new binary, which
 //!   inherits the descriptors. The PID is kept (friendly to service managers
-//!   that track it); there is no fallback once `exec` succeeded.
+//!   that track it). There is **no rollback**: once `exec` succeeded the old
+//!   image is gone, so a new binary that crashes afterwards leaves the
+//!   service down until something restarts it. Prefer `spawn_with` when
+//!   rollback matters.
 //!
 //! On the receiving side the new process calls [`Upgrade::from_env`] early in
 //! `main` and attaches the handle to its servers with
 //! [`Server::upgrade`](crate::Server::upgrade). Each server then picks up the
 //! inherited socket matching its role and address instead of binding a fresh
 //! one; once every inherited socket has been claimed the old process is told
-//! the new one is ready.
+//! the new one is ready. A new process that cannot serve after all (say a
+//! startup step after its servers came up failed) can say so with
+//! [`Upgrade::abort`] before exiting.
 //!
 //! The handle is independent of any updater. With
 //! [rsupd](https://crates.io/crates/rsupd), wire it into the restart hook:
@@ -70,6 +82,8 @@
 //!     let upgrade = upgrade.clone();
 //!     move |program: std::path::PathBuf| -> httpsd::Result<()> {
 //!         // rsupd: `upgrade.spawn_with(|env| restart.startup_delay(0).envs(env).spawn())`
+//!         // Blocks through the probation: `Err` if the new binary failed and
+//!         // this process went back to serving.
 //!         upgrade.spawn_with(|env| std::process::Command::new(program).envs(env).spawn())
 //!     }
 //! };
@@ -150,6 +164,16 @@ pub const DEFAULT_MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`Upgrade::set_h3_drain_timeout`].
 pub const DEFAULT_H3_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Spawn mode: how long the new process is on probation once it reports
+/// ready, unless changed with [`Upgrade::set_probation`]. Long enough for a
+/// binary that crashes on its first requests, or fails its health check, to
+/// be caught; short enough not to hold the upgrade up.
+pub const DEFAULT_PROBATION: Duration = Duration::from_secs(10);
+
+/// How often the [health check](Upgrade::set_health_check) runs during the
+/// probation, unless changed with [`Upgrade::set_health_check_interval`].
+pub const DEFAULT_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How long the new process waits for the old one to send its sockets.
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the new process (to notice it exiting).
@@ -157,6 +181,14 @@ const READY_POLL: Duration = Duration::from_millis(100);
 /// Spawn mode: how long sending one connection to the new process may block
 /// before the handover of connections is abandoned.
 const CONN_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Spawn mode, rolling back: how long a new process that failed its
+/// probation is given to exit after `SIGTERM`, before `SIGKILL`.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Longest `ABORT` reason kept.
+const MAX_ABORT_REASON: usize = 1024;
+
+/// A user-supplied health check, run during the probation.
+type HealthCheck = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
 
 /// A handle coordinating seamless upgrades for every server of this process.
 /// Cheap to clone; all clones share one state. See the [module docs](self).
@@ -202,6 +234,13 @@ struct State {
     ready_timeout: Option<Duration>,
     migration_timeout: Option<Duration>,
     h3_drain_timeout: Option<Duration>,
+    probation: Option<Duration>,
+    health_check: Option<HealthCheck>,
+    health_check_interval: Option<Duration>,
+    /// Spawn mode, old process, from READY until `DONE` (or a rollback): a
+    /// clone of the channel a thread reads (the new process's failures, its
+    /// forwarded HTTP/3 datagrams); shut down to end that thread.
+    watcher: Option<UnixStream>,
     /// Old process: connections are being handed over.
     migrate: Option<Migrate>,
     /// Exec mode: connections collected for the new image.
@@ -288,8 +327,12 @@ enum Phase {
     /// Normal operation.
     #[default]
     Serving,
-    /// `spawn_with` is starting the new process; servers keep serving.
+    /// `spawn_with` is starting the new process (or stopping one that failed
+    /// its probation); servers keep serving.
     Spawning,
+    /// The new process is serving and on probation: servers stop accepting
+    /// but keep their connections, ready to resume.
+    Probation,
     /// `exec_with` is draining the servers and will exec.
     Exec,
     /// The exec failed after the servers had stopped.
@@ -390,6 +433,77 @@ impl Upgrade {
         self.lock().h3_drain_timeout = Some(timeout);
     }
 
+    /// Spawn mode: set how long the new process is on probation once it
+    /// reports ready (default [`DEFAULT_PROBATION`]). Meanwhile this process
+    /// accepts no new connection — the new one takes them — but keeps
+    /// serving its open connections, and rolls the upgrade back if the new
+    /// process fails (see [`spawn_with`](Self::spawn_with)). Zero hands over
+    /// right after READY, with no rollback window. Exec mode has no
+    /// probation: there is nothing left to roll back to once `exec`
+    /// succeeded.
+    pub fn set_probation(&self, probation: Duration) {
+        self.lock().probation = Some(probation);
+    }
+
+    /// Spawn mode: check the new process's health during its
+    /// [probation](Self::set_probation): `check` runs every
+    /// [interval](Self::set_health_check_interval) and once more at the end
+    /// of the probation, on the thread calling
+    /// [`spawn_with`](Self::spawn_with). A single `Err` (or panic) fails the
+    /// new process: the upgrade is rolled back and `spawn_with` returns an
+    /// error carrying the message. Retry inside `check` if one failure
+    /// should not count; give any I/O it does a timeout of its own (the
+    /// probation waits for it).
+    ///
+    /// During the probation new connections to the shared listeners reach
+    /// the **new** process, so a check that connects to the public address
+    /// (e.g. requests a status URL) tests the new binary.
+    pub fn set_health_check<F, E>(&self, check: F)
+    where
+        F: Fn() -> std::result::Result<(), E> + Send + Sync + 'static,
+        E: std::fmt::Display,
+    {
+        let check: HealthCheck = Arc::new(move || check().map_err(|e| e.to_string()));
+        self.lock().health_check = Some(check);
+    }
+
+    /// Set how often the [health check](Self::set_health_check) runs during
+    /// the probation (default [`DEFAULT_HEALTH_CHECK_INTERVAL`]).
+    pub fn set_health_check_interval(&self, interval: Duration) {
+        self.lock().health_check_interval = Some(interval);
+    }
+
+    /// Spawn mode, new process: tell the old process this one cannot take
+    /// over after all — e.g. a startup step that runs once its servers are
+    /// up failed — then exit. During the old process's
+    /// [probation](Self::set_probation) (or before this process reported
+    /// ready) the old process resumes serving, stops this one (`SIGTERM`,
+    /// then `SIGKILL`) and its [`spawn_with`](Self::spawn_with) fails with
+    /// `reason`. Past the probation the old process is already handing its
+    /// connections over and ignores it. No-op in a process not started by
+    /// `spawn_with`, or once the old one finished handing over.
+    pub fn abort(&self, reason: &str) -> Result<()> {
+        let st = self.lock();
+        let Some(sock) = &st.prev else {
+            return Ok(());
+        };
+        if st.prev_finished {
+            return Ok(());
+        }
+        let mut end = reason.len().min(MAX_ABORT_REASON);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        let frame = wire::encode_frame(kind::ABORT, &[], &reason.as_bytes()[..end]);
+        // After READY, HTTP/3 datagrams may be streaming to the old process:
+        // queue behind them rather than interleave.
+        if st.ready_sent && quic::send_to_prev(&st, &frame) {
+            return Ok(());
+        }
+        sys::send_with_fds(sock, &frame, &[])?;
+        Ok(())
+    }
+
     /// Tell the process we replaced that this one is serving, so it stops
     /// accepting. Sent automatically once every inherited socket has been
     /// claimed by a server; call this when the new configuration no longer uses
@@ -407,13 +521,32 @@ impl Upgrade {
     ///
     /// `launch` receives the environment variables the new process needs and
     /// must start it with them, inheriting this process's descriptors (the
-    /// default for [`std::process::Command`]). Once the new process reports
-    /// ready, every server attached to this handle stops accepting, hands its
-    /// open connections over as they become idle (every runtime, HTTP/3
-    /// included), finishes the others, and its `run*` call returns `Ok(())`
-    /// once they are all gone; this method
-    /// returns as soon as the new process took over (it does not wait for
-    /// the connections).
+    /// default for [`std::process::Command`]).
+    ///
+    /// Once the new process reports ready, it is on **probation** (see
+    /// [`set_probation`](Self::set_probation), default
+    /// [`DEFAULT_PROBATION`]): every server attached to this handle stops
+    /// accepting new connections (HTTP/3 ones stop reading their UDP socket)
+    /// — the new process takes them — but keeps serving its open connections
+    /// itself, and keeps its sockets. If the new process fails meanwhile — it
+    /// exits, closes the handover channel, gives up
+    /// ([`abort`](Self::abort)), or the [health
+    /// check](Self::set_health_check) fails — it is stopped (`SIGTERM`, then
+    /// `SIGKILL` after a short grace), this process resumes accepting at once
+    /// and an error describing the failure is returned: the upgrade was
+    /// rolled back. Connections the new process had accepted are lost (their
+    /// clients reconnect, to this process); those this process kept serving
+    /// are untouched. A later `spawn_with` may try again.
+    ///
+    /// Past the probation, every server hands its open connections over as
+    /// they become idle (every runtime, HTTP/3 included), finishes the
+    /// others, and its `run*` call returns `Ok(())` once they are all gone.
+    ///
+    /// This method blocks through the probation and returns `Ok(())` only
+    /// once it passed: the new process took over for good (it does not wait
+    /// for the connections). Call it from a thread of its own (an updater's
+    /// restart hook, such as rsupd's `on_restart`, runs on the updater's
+    /// thread, which is fine).
     ///
     /// If `launch` fails, the new process exits, or it does not report ready
     /// within the [ready timeout](Self::set_ready_timeout), it is killed, an
@@ -427,7 +560,7 @@ impl Upgrade {
         F: FnOnce(Vec<(String, String)>) -> std::result::Result<Child, E>,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (snapshot, timeout, migration_timeout, h3_drain_timeout, quic_generation) = {
+        let (snapshot, timeout, quic_generation) = {
             let mut st = self.lock();
             if st.phase != Phase::Serving {
                 return Err(bad("an upgrade is already in progress"));
@@ -439,12 +572,10 @@ impl Upgrade {
             (
                 snapshot(&st),
                 st.ready_timeout.unwrap_or(DEFAULT_READY_TIMEOUT),
-                st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
-                st.h3_drain_timeout.unwrap_or(DEFAULT_H3_DRAIN_TIMEOUT),
                 quic::own_generation(&st),
             )
         };
-        let result = (|| {
+        let started = (|| {
             let snapshot = snapshot?;
             let (ours, theirs) = UnixStream::pair()?;
             sys::set_cloexec(theirs.as_raw_fd(), false)?;
@@ -453,18 +584,7 @@ impl Upgrade {
                 .map_err(|e| Error::Upgrade(format!("starting the new process: {}", e.into())))?;
             drop(theirs);
             match hand_over_and_wait(&ours, &snapshot, quic_generation, &mut child, timeout) {
-                Ok(peer) => {
-                    eprintln!(
-                        "httpsd: upgrade: handed over to process {}, {}",
-                        child.id(),
-                        if peer.takes_conns {
-                            "moving connections"
-                        } else {
-                            "draining"
-                        }
-                    );
-                    Ok((ours, peer))
-                }
+                Ok(peer) => Ok((ours, peer, child)),
                 Err(e) => {
                     // A send failure usually means the new process died; say so.
                     // It closes its descriptors before it is reapable, so give
@@ -484,64 +604,216 @@ impl Upgrade {
                 }
             }
         })();
-        let mut st = self.lock();
-        let result = match result {
-            Ok((ours, peer)) => {
-                // The new process forwards our HTTP/3 datagrams over a clone
-                // of the channel and takes our HTTP/3 connections.
-                let quic_reader = (peer.takes_conns && peer.takes_quic)
-                    .then(|| ours.try_clone().ok())
-                    .flatten()
-                    .map(|sock| (sock, peer.rest));
-                let channel = if peer.takes_conns {
-                    // Keep the channel: connections go over it as they become
-                    // idle, until every server has stopped (or the deadline).
-                    let now = Instant::now();
-                    let deadline = now + migration_timeout;
-                    // Busy HTTP/3 connections are served past the deadline,
-                    // up to this bound.
-                    let h3_until = deadline.max(now + h3_drain_timeout);
-                    let channel = Arc::new(Mutex::new(
-                        ours.set_write_timeout(Some(CONN_SEND_TIMEOUT))
-                            .is_ok()
-                            .then_some(ours),
-                    ));
-                    st.migrate = Some(Migrate {
-                        deadline,
-                        target: Target::Spawn(Arc::clone(&channel)),
-                        peer_features: peer.features,
-                    });
-                    self.inner.migrating.store(true, Ordering::SeqCst);
-                    Some((channel, deadline, h3_until))
-                } else {
-                    // Best effort: an older new process does not listen for it.
-                    let _ = send_frame(&ours, kind::DONE, &[], &[]);
-                    None
-                };
-                st.phase = Phase::HandedOver;
-                for (id, s) in &st.runs {
-                    // HTTP/3 loops moving their connections stop once done.
-                    if quic_reader.is_none() || !quic::is_quic_run(&st, *id) {
-                        s.trigger();
-                    }
-                }
-                if let Some((channel, deadline, h3_until)) = channel {
-                    if quic_reader.is_some() {
-                        let out = quic::Out::Spawn(Arc::clone(&channel));
-                        quic::start_handover(self, &mut st, out, deadline, h3_until, quic_reader);
-                    }
-                    let upgrade = self.clone();
-                    std::thread::spawn(move || upgrade.finish_spawn(channel, deadline));
-                }
-                Ok(())
-            }
+        let (ours, mut peer, mut child) = match started {
+            Ok(v) => v,
             Err(e) => {
-                st.phase = Phase::Serving;
-                Err(e)
+                self.lock().phase = Phase::Serving;
+                self.inner.cond.notify_all();
+                return Err(e);
             }
         };
+        match self.probation(&ours, &mut peer, &mut child) {
+            Ok(()) => {
+                self.take_over(ours, &peer, child.id());
+                Ok(())
+            }
+            Err(reason) => Err(self.roll_back(&ours, &mut child, &reason)),
+        }
+    }
+
+    /// Spawn mode, once the new process is ready: stop accepting (it does
+    /// meanwhile), keep serving our connections, and watch it for the
+    /// probation period. `Err` with the reason if it failed.
+    fn probation(
+        &self,
+        ours: &UnixStream,
+        peer: &mut NewProcess,
+        child: &mut Child,
+    ) -> std::result::Result<(), String> {
+        let (failed_tx, failed) = std::sync::mpsc::channel();
+        let (probation, check, interval) = {
+            let mut st = self.lock();
+            st.phase = Phase::Probation;
+            for (_, s) in &st.runs {
+                s.set_paused(true);
+            }
+            // The new process forwards our HTTP/3 datagrams (it reads the
+            // shared socket now): our loops stop reading it.
+            let inject = quic::begin_probation(&mut st, peer.takes_conns && peer.takes_quic);
+            let rest = std::mem::take(&mut peer.rest);
+            let watcher = ours.try_clone().and_then(|sock| {
+                let ctl = sock.try_clone()?;
+                std::thread::Builder::new()
+                    .name("httpsd-upgrade-watch".into())
+                    .spawn(move || watch_channel(sock, rest, inject, failed_tx))?;
+                Ok(ctl)
+            });
+            match watcher {
+                Ok(ctl) => st.watcher = Some(ctl),
+                Err(e) => return Err(format!("cannot watch the handover channel: {e}")),
+            }
+            (
+                st.probation.unwrap_or(DEFAULT_PROBATION),
+                st.health_check.clone(),
+                st.health_check_interval
+                    .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL)
+                    .max(Duration::from_millis(1)),
+            )
+        };
+        eprintln!(
+            "httpsd: upgrade: process {} is serving; on probation for {probation:?}",
+            child.id()
+        );
+        let run_check = |check: &HealthCheck| match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| check()),
+        ) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("the health check failed: {e}")),
+            Err(_) => Err("the health check panicked".to_owned()),
+        };
+        let deadline = Instant::now() + probation;
+        let mut next_check = Instant::now() + interval;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Err(format!("the new process exited ({status})")),
+                Ok(None) => {}
+                Err(e) => return Err(format!("cannot check on the new process: {e}")),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // One last check right before committing to the new process.
+                return check.as_ref().map_or(Ok(()), run_check);
+            }
+            if self.lock().runs.is_empty() {
+                // Every server stopped meanwhile: nothing left to roll back to.
+                return Ok(());
+            }
+            let mut wake = deadline.min(now + READY_POLL);
+            if let Some(check) = &check {
+                if now >= next_check {
+                    run_check(check)?;
+                    next_check = Instant::now() + interval;
+                }
+                wake = wake.min(next_check);
+            }
+            match failed.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+                Ok(reason) => return Err(reason),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("stopped watching the handover channel".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Spawn mode: the new process failed its probation. Stop it, resume
+    /// serving at once, and return the error for `spawn_with`.
+    fn roll_back(&self, ours: &UnixStream, child: &mut Child, reason: &str) -> Error {
+        let pid = child.id();
+        // `try_wait` keeps the status of a reaped child: only signal one that
+        // is still ours (its PID cannot have been reused).
+        let exited = child.try_wait().ok().flatten();
+        if exited.is_none() {
+            let _ = sys::terminate(child);
+        }
+        {
+            let mut st = self.lock();
+            // Not `Serving` yet: no new upgrade until the old one is gone.
+            st.phase = Phase::Spawning;
+            for (_, s) in &st.runs {
+                s.set_paused(false);
+            }
+            quic::roll_back(&mut st);
+            // Ends the watcher (and any forwarding).
+            if let Some(w) = st.watcher.take() {
+                let _ = w.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let _ = ours.shutdown(std::net::Shutdown::Both);
+        let status = exited.or_else(|| wait_exit(child, TERM_GRACE)).or_else(|| {
+            let _ = child.kill();
+            child.wait().ok()
+        });
+        let status = status.map_or_else(String::new, |s| format!(" ({s})"));
+        eprintln!(
+            "httpsd: upgrade: rolled back: process {pid} failed its probation: {reason}{status}; \
+             serving again"
+        );
+        let mut st = self.lock();
+        st.phase = Phase::Serving;
         self.inner.cond.notify_all();
-        result
+        Error::Upgrade(format!(
+            "the new process ({pid}) failed during its probation, upgrade rolled back: \
+             {reason}{status}"
+        ))
+    }
+
+    /// Spawn mode, past the probation: the new process takes over for good.
+    /// Every server stops, handing its connections over as they become idle.
+    fn take_over(&self, ours: UnixStream, peer: &NewProcess, pid: u32) {
+        let mut st = self.lock();
+        let (migration_timeout, h3_drain_timeout) = (
+            st.migration_timeout.unwrap_or(DEFAULT_MIGRATION_TIMEOUT),
+            st.h3_drain_timeout.unwrap_or(DEFAULT_H3_DRAIN_TIMEOUT),
+        );
+        eprintln!(
+            "httpsd: upgrade: handed over to process {pid}, {}",
+            if peer.takes_conns {
+                "moving connections"
+            } else {
+                "draining"
+            }
+        );
+        // Whether the new process forwards our HTTP/3 datagrams (our loops
+        // stopped reading for the probation) and takes our HTTP/3
+        // connections.
+        let forwarded = quic::end_probation(&mut st);
+        let channel = if peer.takes_conns {
+            // Keep the channel: connections go over it as they become
+            // idle, until every server has stopped (or the deadline).
+            let now = Instant::now();
+            let deadline = now + migration_timeout;
+            // Busy HTTP/3 connections are served past the deadline, up to
+            // this bound.
+            let h3_until = deadline.max(now + h3_drain_timeout);
+            let channel = Arc::new(Mutex::new(
+                ours.set_write_timeout(Some(CONN_SEND_TIMEOUT))
+                    .is_ok()
+                    .then_some(ours),
+            ));
+            st.migrate = Some(Migrate {
+                deadline,
+                target: Target::Spawn(Arc::clone(&channel)),
+                peer_features: peer.features,
+            });
+            self.inner.migrating.store(true, Ordering::SeqCst);
+            Some((channel, deadline, h3_until))
+        } else {
+            // Best effort: an older new process does not listen for it.
+            let _ = send_frame(&ours, kind::DONE, &[], &[]);
+            if let Some(w) = st.watcher.take() {
+                let _ = w.shutdown(std::net::Shutdown::Both);
+            }
+            None
+        };
+        st.phase = Phase::HandedOver;
+        for (id, s) in &st.runs {
+            // HTTP/3 loops moving their connections stop once done.
+            if !forwarded || !quic::is_quic_run(&st, *id) {
+                s.trigger();
+            }
+            // Stopping (or not accepting anyway): the pause is moot.
+            s.set_paused(false);
+        }
+        if let Some((channel, deadline, h3_until)) = channel {
+            if forwarded {
+                let out = quic::Out::Spawn(Arc::clone(&channel));
+                quic::start_handover(self, &mut st, out, deadline, h3_until, true);
+            }
+            let upgrade = self.clone();
+            std::thread::spawn(move || upgrade.finish_spawn(channel, deadline));
+        }
+        self.inner.cond.notify_all();
     }
 
     /// Spawn mode, after the new process took over: once every server has
@@ -577,7 +849,10 @@ impl Upgrade {
         if let Some(sock) = lock_ignoring_poison(&channel).take() {
             let _ = send_frame(&sock, kind::DONE, &[], &[]);
         }
-        quic::end_spawn(&mut self.lock());
+        // Stop reading forwarded datagrams (and watching the new process).
+        if let Some(w) = self.lock().watcher.take() {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// [`spawn_with`](Self::spawn_with) running `program` with this process's
@@ -645,7 +920,7 @@ impl Upgrade {
                     }
                     let quic_generation = quic::own_generation(&st);
                     let out = quic::Out::Exec;
-                    quic::start_handover(self, &mut st, out, deadline, deadline, None);
+                    quic::start_handover(self, &mut st, out, deadline, deadline, false);
                     (s, quic_generation)
                 }
                 Err(e) => return e,
@@ -960,8 +1235,10 @@ impl Upgrade {
         let id = st.next_run;
         st.next_run += 1;
         st.runs.push((id, shutdown.clone()));
-        if matches!(st.phase, Phase::Exec | Phase::HandedOver) {
-            shutdown.trigger();
+        match st.phase {
+            Phase::Exec | Phase::HandedOver => shutdown.trigger(),
+            Phase::Probation => shutdown.set_paused(true),
+            _ => {}
         }
         RunGuard {
             upgrade: self.clone(),
@@ -1420,6 +1697,12 @@ fn hand_over_and_wait(
             Ok(n) => {
                 reader.feed(&buf[..n]);
                 while let Some(frame) = reader.next_frame()? {
+                    if frame.kind == kind::ABORT {
+                        return Err(Error::Upgrade(format!(
+                            "the new process gave up: {}",
+                            abort_reason(&frame.payload)
+                        )));
+                    }
                     if frame.kind == kind::READY {
                         // An older new process sends an empty READY.
                         let hello = wire::parse_hello(&frame.payload).ok();
@@ -1451,6 +1734,55 @@ fn hand_over_and_wait(
             return Err(bad("the new process did not report ready in time"));
         }
     }
+}
+
+/// The reason an `ABORT` frame gives, for messages.
+fn abort_reason(payload: &[u8]) -> String {
+    let reason = String::from_utf8_lossy(&payload[..payload.len().min(MAX_ABORT_REASON)]);
+    if reason.trim().is_empty() {
+        "no reason given".to_owned()
+    } else {
+        reason.into_owned()
+    }
+}
+
+/// Spawn mode, old process, from READY: read what the new process sends.
+/// During the probation, report its failure on `failed` (it gave up, or the
+/// channel closed); throughout, inject its forwarded HTTP/3 datagrams. Ends
+/// when the channel closes or is shut down (after `DONE`, or a rollback).
+fn watch_channel(
+    sock: UnixStream,
+    mut reader: FrameReader,
+    inject: quic::Injector,
+    failed: std::sync::mpsc::Sender<String>,
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let reason = 'watch: loop {
+        loop {
+            match reader.next_frame() {
+                Ok(Some(frame)) => match frame.kind {
+                    kind::QUIC_DGRAM => inject.inject(&frame.payload),
+                    kind::ABORT => {
+                        let reason = abort_reason(&frame.payload);
+                        // Ignored once the probation is over (nobody listens).
+                        let _ = failed.send(format!("the new process gave up: {reason}"));
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(e) => break 'watch format!("the new process sent a malformed frame: {e}"),
+            }
+        }
+        // The new process sends no descriptors: any received are closed.
+        let mut fds = Vec::new();
+        match sys::recv_with_fds(&sock, &mut buf, &mut fds) {
+            Ok(0) => break "the new process closed the handover channel".to_owned(),
+            Ok(n) => reader.feed(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break format!("reading the handover channel: {e}"),
+        }
+    };
+    let _ = failed.send(reason);
 }
 
 /// What exec mode hands to the new image.

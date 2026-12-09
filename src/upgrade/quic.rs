@@ -10,7 +10,11 @@
 //!   the datagrams of the old process's connections back to it over the
 //!   channel (`QUIC_DGRAM`), where they are injected into the right loop. The
 //!   old loops keep serving their connections that way (responses leave the
-//!   shared socket directly) and export each one as soon as it is quiescent
+//!   shared socket directly). During the new process's probation that is
+//!   all: should it fail, the loops simply read the socket again (the
+//!   connections the new process had opened are lost; their clients
+//!   reconnect, to the old process). Past the probation the old loops
+//!   export each connection as soon as it is quiescent
 //!   (`QUIC_CONN`); the new process imports it and carries on. An old loop
 //!   stops once it holds no connection. A connection still busy at the
 //!   migration deadline (a long download, a long poll, requests back to
@@ -38,8 +42,8 @@
 //! anything past its deadline: a rejected request is at least retried
 //! against the new image.)
 //!
-//! A connection from a build that issued no generation-tagged connection IDs
-//! (httpsd ≤ 0.2.1) cannot be told apart and is not moved.
+//! Releases up to 0.2.1 have no handover at all: upgrading from one is a
+//! plain restart, nothing moves.
 
 use super::*;
 
@@ -87,10 +91,11 @@ pub(super) struct QuicState {
     /// ... and their receiving end, until READY starts the sender thread.
     #[cfg(feature = "h3")]
     forward_rx: Option<Receiver<Vec<u8>>>,
-    /// Old process, spawn mode: the channel end the forwarded datagrams are
-    /// read from, shut down after `DONE` to end the reader.
+    /// Old process, spawn mode: the loops that stopped reading the shared
+    /// socket for the new process's probation (they read it again if it
+    /// fails).
     #[cfg(feature = "h3")]
-    reader: Option<UnixStream>,
+    probation: Vec<LoopHandle>,
 }
 
 /// An exported connection in transit: the address of the UDP socket it
@@ -226,6 +231,20 @@ pub(super) fn route(upgrade: &Upgrade, addr: SocketAddr, state: &[u8]) {
     }
 }
 
+/// Spawn mode, new process: queue `frame` for the old process behind the
+/// HTTP/3 datagrams forwarded to it, if they are; `false` if nothing is
+/// forwarded (send it directly).
+pub(super) fn send_to_prev(st: &State, frame: &[u8]) -> bool {
+    #[cfg(feature = "h3")]
+    if let Some(tx) = &st.quic.forward
+        && st.quic.forward_rx.is_none()
+    {
+        return tx.send(frame.to_vec()).is_ok();
+    }
+    let _ = (st, frame);
+    false
+}
+
 #[cfg(feature = "h3")]
 fn import(handle: &LoopHandle, state: &[u8]) {
     // The loop reports a failed import itself.
@@ -303,20 +322,101 @@ pub(super) enum Out {
     Exec,
 }
 
+/// Injects the HTTP/3 datagrams the new process forwards (spawn mode) into
+/// the loop of their socket.
+pub(super) struct Injector {
+    #[cfg(feature = "h3")]
+    loops: Vec<(SocketAddr, LoopHandle)>,
+}
+
+impl Injector {
+    /// Inject one `QUIC_DGRAM` frame's payload; dropped if no loop serves
+    /// its socket (or none is forwarded to).
+    pub(super) fn inject(&self, payload: &[u8]) {
+        #[cfg(feature = "h3")]
+        {
+            let Ok((addr, peer, datagram)) = wire::parse_quic_dgram(payload) else {
+                return;
+            };
+            if let Some((_, handle)) = self.loops.iter().find(|(a, _)| *a == addr) {
+                let _ = handle.inject(Forwarded {
+                    datagram: datagram.to_vec(),
+                    peer,
+                    local: Some(addr),
+                    generation: handle.generation(),
+                });
+            }
+        }
+        #[cfg(not(feature = "h3"))]
+        let _ = payload;
+    }
+}
+
+/// Spawn mode, old process, the new one is ready: if it `forwards` our
+/// datagrams, every loop stops reading the shared socket (the new process
+/// reads it) and is fed through the returned injector instead. Without
+/// forwarding the loops keep reading until the probation ends (and are then
+/// simply stopped).
+pub(super) fn begin_probation(st: &mut State, forwards: bool) -> Injector {
+    #[cfg(feature = "h3")]
+    {
+        if !forwards {
+            return Injector { loops: Vec::new() };
+        }
+        let loops = st.quic.loops.clone();
+        for l in &loops {
+            let _ = l.handle.stop_reading();
+        }
+        st.quic.probation = loops.iter().map(|l| l.handle.clone()).collect();
+        Injector {
+            loops: loops.into_iter().map(|l| (l.addr, l.handle)).collect(),
+        }
+    }
+    #[cfg(not(feature = "h3"))]
+    {
+        let _ = (st, forwards);
+        Injector {}
+    }
+}
+
+/// Spawn mode, the new process passed its probation: whether our loops are
+/// fed by its forwarding (they then move their connections; otherwise they
+/// are just stopped).
+pub(super) fn end_probation(st: &mut State) -> bool {
+    #[cfg(feature = "h3")]
+    return !std::mem::take(&mut st.quic.probation).is_empty();
+    #[cfg(not(feature = "h3"))]
+    {
+        let _ = st;
+        false
+    }
+}
+
+/// Spawn mode, the new process failed its probation: our loops read the
+/// shared socket again.
+pub(super) fn roll_back(st: &mut State) {
+    #[cfg(feature = "h3")]
+    for handle in std::mem::take(&mut st.quic.probation) {
+        let _ = handle.resume_reading();
+    }
+    #[cfg(not(feature = "h3"))]
+    let _ = st;
+}
+
 /// The old process hands over: every HTTP/3 loop starts moving its
 /// connections to `out` until it is empty or `until`, then closes those left
 /// and stops. `deadline` is the migration deadline (`until` in exec mode;
 /// in spawn mode busy connections are served past it, up to `until`). In
-/// spawn mode (`reader` set: the channel end the new process forwards
-/// datagrams on, with what was read past READY) the loops stop reading the
-/// shared socket first. Counts the watchers in `QuicState::busy`.
+/// spawn mode the loops already stopped reading the shared socket (see
+/// [`begin_probation`]); in exec mode they keep reading it but refuse new
+/// requests. Counts the watchers in `QuicState::busy`.
 pub(super) fn start_handover(
     upgrade: &Upgrade,
     st: &mut State,
     out: Out,
     deadline: Instant,
     until: Instant,
-    reader: Option<(UnixStream, FrameReader)>,
+    spawn: bool,
 ) {
     #[cfg(feature = "h3")]
     {
@@ -324,22 +424,7 @@ pub(super) fn start_handover(
         if loops.is_empty() {
             return;
         }
-        if let Some((sock, rest)) = reader {
-            if let Ok(ctl) = sock.try_clone() {
-                st.quic.reader = Some(ctl);
-            }
-            let targets: Vec<(SocketAddr, LoopHandle)> =
-                loops.iter().map(|l| (l.addr, l.handle.clone())).collect();
-            let spawned = std::thread::Builder::new()
-                .name("httpsd-upgrade-inject".into())
-                .spawn(move || read_forwarded(sock, rest, targets));
-            if let Err(e) = spawned {
-                eprintln!("httpsd: upgrade: cannot receive forwarded datagrams: {e}");
-            }
-            for l in &loops {
-                let _ = l.handle.stop_reading();
-            }
-        } else {
+        if !spawn {
             // Exec: no new requests, so busy connections quiesce.
             for l in &loops {
                 let _ = l.handle.refuse_new_requests();
@@ -362,17 +447,7 @@ pub(super) fn start_handover(
         }
     }
     #[cfg(not(feature = "h3"))]
-    let _ = (upgrade, st, out, deadline, until, reader);
-}
-
-/// Spawn mode, old process, after `DONE`: stop reading forwarded datagrams.
-pub(super) fn end_spawn(st: &mut State) {
-    #[cfg(feature = "h3")]
-    if let Some(sock) = st.quic.reader.take() {
-        let _ = sock.shutdown(std::net::Shutdown::Both);
-    }
-    #[cfg(not(feature = "h3"))]
-    let _ = st;
+    let _ = (upgrade, st, out, deadline, until, spawn);
 }
 
 /// Move one loop's connections to `out` as they quiesce, until it holds
@@ -449,44 +524,6 @@ fn deliver(upgrade: &Upgrade, addr: SocketAddr, out: &Out, blob: &ConnBlob) {
             let mut state = SecretBuf::with_capacity(blob.as_bytes().len());
             state.extend_from_slice(blob.as_bytes());
             upgrade.lock().quic.exec_blobs.push(Blob { addr, state });
-        }
-    }
-}
-
-/// Spawn mode, old process: inject the datagrams the new process forwards
-/// into the loop of their socket, until the channel closes.
-#[cfg(feature = "h3")]
-fn read_forwarded(sock: UnixStream, mut reader: FrameReader, loops: Vec<(SocketAddr, LoopHandle)>) {
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        loop {
-            let frame = match reader.next_frame() {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("httpsd: upgrade: forwarded datagrams: {e}");
-                    return;
-                }
-            };
-            if frame.kind != kind::QUIC_DGRAM {
-                continue;
-            }
-            let Ok((addr, peer, datagram)) = wire::parse_quic_dgram(&frame.payload) else {
-                continue;
-            };
-            if let Some((_, handle)) = loops.iter().find(|(a, _)| *a == addr) {
-                let _ = handle.inject(Forwarded {
-                    datagram: datagram.to_vec(),
-                    peer,
-                    local: Some(addr),
-                    generation: handle.generation(),
-                });
-            }
-        }
-        let mut fds = Vec::new();
-        match sys::recv_with_fds(&sock, &mut buf, &mut fds) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => reader.feed(&buf[..n]),
         }
     }
 }

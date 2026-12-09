@@ -115,6 +115,13 @@ pub(crate) fn run(
         if shutdown.is_triggered() {
             break;
         }
+        // A seamless upgrade's new process is on probation and accepts
+        // meanwhile; keep serving the open connections, accept again if it
+        // is rolled back.
+        if shutdown.is_paused() {
+            thread::sleep(common::SHUTDOWN_POLL);
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _addr)) => {
                 // The listener is non-blocking so the accept loop can poll the
@@ -374,6 +381,11 @@ pub(crate) fn run_http_redirect(
                 drain_redirects(&inflight, port);
             }
             break;
+        }
+        // Upgrade on probation: the new process accepts meanwhile.
+        if shutdown.is_paused() {
+            thread::sleep(common::SHUTDOWN_POLL);
+            continue;
         }
         match listener.accept() {
             Ok((mut stream, _addr)) => {

@@ -259,10 +259,39 @@ pub(crate) fn state_file() -> io::Result<File> {
     Ok(file)
 }
 
+/// Ask a child process to exit (`SIGTERM`), unlike [`Child::kill`]'s
+/// `SIGKILL`. The caller must not have reaped it yet (no successful `wait`
+/// or `try_wait` returning a status), so its PID cannot have been reused.
+///
+/// [`Child::kill`]: std::process::Child::kill
+pub(crate) fn terminate(child: &std::process::Child) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(child.id())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID out of range"))?;
+    // SAFETY: plain syscall on integer arguments. `pid` names our own child,
+    // which stays a zombie (holding its PID) until reaped, so the signal
+    // cannot reach an unrelated process.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Seek, Write};
+
+    #[test]
+    fn terminate_sends_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        terminate(&child).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
     use std::os::fd::AsFd;
 
     #[test]

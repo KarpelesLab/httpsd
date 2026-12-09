@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Default)]
 pub struct Shutdown {
     flag: Arc<AtomicBool>,
+    /// Seamless upgrade on probation: stop accepting new connections (keep
+    /// serving open ones) until resumed. Distinct from a shutdown: nothing
+    /// drains and `run*` does not return. Only ever set by the upgrade layer.
+    paused: Arc<AtomicBool>,
     /// Callbacks fired on [`trigger`](Shutdown::trigger): event-loop runtimes
     /// register one to wake up at once instead of polling the flag.
     #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
@@ -24,9 +28,16 @@ pub struct Shutdown {
 struct Hooks {
     next: u64,
     list: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+    /// [`Shutdown::on_pause`] callbacks.
+    pause: Vec<(u64, PauseHook)>,
 }
 
-/// Unregisters a [`Shutdown::on_trigger`] callback when dropped.
+/// A [`Shutdown::on_pause`] callback.
+#[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+type PauseHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Unregisters a [`Shutdown::on_trigger`] / [`Shutdown::on_pause`] callback
+/// when dropped.
 #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
 pub(crate) struct TriggerHook {
     hooks: Arc<std::sync::Mutex<Hooks>>,
@@ -38,6 +49,7 @@ impl Drop for TriggerHook {
     fn drop(&mut self) {
         let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         hooks.list.retain(|(id, _)| *id != self.id);
+        hooks.pause.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -52,6 +64,22 @@ impl Shutdown {
         let id = hooks.next;
         hooks.next += 1;
         hooks.list.push((id, Arc::new(f)));
+        TriggerHook {
+            hooks: Arc::clone(&self.hooks),
+            id,
+        }
+    }
+
+    /// Call `f` with the new state (on the pausing thread) whenever accepting
+    /// is paused or resumed (see [`is_paused`](Shutdown::is_paused)), until
+    /// the returned guard is dropped. It should only wake the caller. Check
+    /// `is_paused` after registering: a change that happened before is not
+    /// replayed.
+    pub(crate) fn on_pause(&self, f: impl Fn(bool) + Send + Sync + 'static) -> TriggerHook {
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        let id = hooks.next;
+        hooks.next += 1;
+        hooks.pause.push((id, Arc::new(f)));
         TriggerHook {
             hooks: Arc::clone(&self.hooks),
             id,
@@ -82,6 +110,38 @@ impl Shutdown {
     /// Whether shutdown has been requested.
     pub fn is_triggered(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Whether accepting new connections is paused: a seamless upgrade's new
+    /// process is on probation and takes them meanwhile. The runtime keeps
+    /// serving its open connections and resumes accepting when unpaused (the
+    /// upgrade rolled back). Never set outside the upgrade layer.
+    #[cfg_attr(
+        not(any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio")),
+        allow(dead_code)
+    )]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Pause (or resume) accepting new connections; see
+    /// [`is_paused`](Shutdown::is_paused). Idempotent.
+    #[cfg(all(unix, feature = "upgrade"))]
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let changed = self.paused.swap(paused, Ordering::SeqCst) != paused;
+        #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+        if changed {
+            // Call outside the lock: a hook may itself touch the handle.
+            let hooks: Vec<_> = {
+                let hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+                hooks.pause.iter().map(|(_, f)| Arc::clone(f)).collect()
+            };
+            for f in hooks {
+                f(paused);
+            }
+        }
+        #[cfg(not(any(feature = "rt-mio", feature = "rt-tokio")))]
+        let _ = changed;
     }
 }
 
@@ -127,5 +187,28 @@ mod tests {
         drop(hook);
         s.trigger();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(all(unix, feature = "upgrade"))]
+    #[test]
+    fn pausing_is_shared_and_distinct_from_shutdown() {
+        let a = Shutdown::new();
+        let b = a.clone();
+        #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+        let _hook = {
+            let seen = std::sync::Arc::clone(&seen);
+            a.on_pause(move |p| seen.lock().unwrap().push(p))
+        };
+        assert!(!b.is_paused());
+        a.set_paused(true);
+        a.set_paused(true); // idempotent: no second notification
+        assert!(b.is_paused());
+        assert!(!b.is_triggered());
+        b.set_paused(false);
+        assert!(!a.is_paused());
+        #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
     }
 }

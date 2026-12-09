@@ -83,6 +83,27 @@ pub(crate) async fn run(
     if shutdown.is_triggered() {
         trigger_tx.send_replace(true);
     }
+    // Accepting pauses while an upgrade's new process is on probation (it
+    // accepts meanwhile), and resumes if that upgrade is rolled back.
+    // The state is re-read under the channel's lock, so the hook and the
+    // initial sync below cannot leave a stale value behind.
+    let (pause_tx, mut paused) = watch::channel(false);
+    let pause_tx = Arc::new(pause_tx);
+    let sync_pause = {
+        let shutdown = shutdown.clone();
+        move |tx: &watch::Sender<bool>| {
+            tx.send_if_modified(|p| {
+                let now = shutdown.is_paused();
+                std::mem::replace(p, now) != now
+            });
+        }
+    };
+    let sync_pause = Arc::new(sync_pause);
+    let _pause_hook = {
+        let (tx, sync) = (Arc::clone(&pause_tx), Arc::clone(&sync_pause));
+        shutdown.on_pause(move |_| sync(&tx))
+    };
+    sync_pause(&pause_tx);
 
     #[cfg(not(all(unix, feature = "upgrade")))]
     let _ = port;
@@ -111,6 +132,15 @@ pub(crate) async fn run(
     loop {
         if shutdown.is_triggered() {
             break;
+        }
+        if *paused.borrow_and_update() {
+            // Keep taking handed-over connections; accept again once resumed.
+            tokio::select! {
+                Some(adopted) = adopt_rx.recv() => spawn_adopted(adopted, &shared, &limiter),
+                _ = triggered.wait_for(|t| *t) => {}
+                _ = paused.changed() => {}
+            }
+            continue;
         }
         // Bound the accept so the loop periodically re-checks the shutdown flag
         // even if the wakeup were missed.

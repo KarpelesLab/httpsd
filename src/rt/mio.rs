@@ -236,6 +236,13 @@ pub(crate) fn run(
             let _ = wakeups.waker.wake();
         })
     };
+    // Likewise when an upgrade on probation pauses or resumes accepting.
+    let _pause_hook = {
+        let wakeups = Arc::clone(&wakeups);
+        shutdown.on_pause(move |_| {
+            let _ = wakeups.waker.wake();
+        })
+    };
     // Connections handed over by the previous process arrive on its thread:
     // queue them and wake the loop to adopt them.
     #[cfg(all(unix, feature = "upgrade"))]
@@ -259,6 +266,10 @@ pub(crate) fn run(
     // "backoff-until" instant and simply skip processing listener readiness
     // until it passes — existing connections keep being serviced meanwhile.
     let mut accept_backoff_until: Option<Instant> = None;
+    // Accepting is paused while an upgrade's new process is on probation
+    // (it accepts meanwhile). Readiness is edge-triggered, so on resuming
+    // the loop accepts whatever queued up in between at once.
+    let mut paused = false;
 
     loop {
         // Enter drain mode the first time shutdown is observed: stop accepting,
@@ -328,14 +339,35 @@ pub(crate) fn run(
         // While draining we must not accept new connections; leave the listener
         // readiness undrained (readable) just like the backoff case does.
         let draining = drain_deadline.is_some();
+        if shutdown.is_paused() {
+            paused = true;
+        } else if paused && !backing_off {
+            paused = false;
+            // Resumed: take the connections that queued up while paused.
+            if !draining
+                && let Some(backoff) = accept_ready(
+                    &listener,
+                    &poll,
+                    &cfg,
+                    &limiter,
+                    #[cfg(feature = "tls")]
+                    &tls,
+                    &wakeups,
+                    &mut conns,
+                    &mut next_token,
+                )
+            {
+                accept_backoff_until = Some(backoff);
+            }
+        }
 
         for event in events.iter() {
             match event.token() {
-                // Skip the listener while backing off or draining: leave it
-                // readable so the next poll (clamped to wake near
+                // Skip the listener while backing off, draining or paused:
+                // leave it readable so the next poll (clamped to wake near
                 // `accept_backoff_until`, or promptly while draining) will
                 // re-deliver the readiness once we are ready to accept again.
-                LISTENER if backing_off || draining => {}
+                LISTENER if backing_off || draining || paused => {}
                 LISTENER => {
                     if let Some(backoff) = accept_ready(
                         &listener,

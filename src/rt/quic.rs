@@ -21,8 +21,8 @@
 //! # Handover
 //!
 //! The event loop can be steered through a [`LoopHandle`] (see [`control`] and
-//! [`run_with`]): inject forwarded datagrams, stop reading the shared socket,
-//! export every quiescent connection ([`export_conn`]) to a sink, import a
+//! [`run_with`]): inject forwarded datagrams, stop (and resume) reading the
+//! shared socket, export every quiescent connection ([`export_conn`]) to a sink, import a
 //! connection exported by another process ([`import_conn`]), refuse new
 //! requests so busy connections quiesce, and close every connection it gives
 //! up on (so its client reconnects at once). Without a handle the loop behaves
@@ -399,6 +399,7 @@ enum Command {
     Import(ConnBlob, Option<Sender<Result<SocketAddr>>>),
     SetForwarder(Option<Forwarder>),
     StopReading,
+    ResumeReading,
     ExportQuiescent(Sender<ConnBlob>),
     RefuseNewRequests,
     CloseAll(Sender<()>),
@@ -508,6 +509,12 @@ impl LoopHandle {
     /// once the new process reads the shared socket.
     pub(crate) fn stop_reading(&self) -> Result<()> {
         self.send(Command::StopReading)
+    }
+
+    /// Read the socket again after [`stop_reading`](Self::stop_reading): the
+    /// process it was left to is gone (a rolled-back upgrade).
+    pub(crate) fn resume_reading(&self) -> Result<()> {
+        self.send(Command::ResumeReading)
     }
 
     /// From now on, export every connection as soon as it is quiescent (HTTP/3
@@ -1106,6 +1113,7 @@ impl Loop {
             }
             Command::SetForwarder(f) => self.forwarder = f,
             Command::StopReading => self.reading = false,
+            Command::ResumeReading => self.reading = true,
             Command::ExportQuiescent(sink) => self.export_sink = Some(sink),
             Command::RefuseNewRequests => {
                 self.refuse_new = true;
@@ -2101,6 +2109,29 @@ mod tests {
         assert_eq!(client.get("/three"), (200, "B:/three".into()));
         assert_eq!(b.handle.connection_count(), 1);
         b.stop();
+    }
+
+    /// A loop that stopped reading the socket (another process took it over)
+    /// reads it again once resumed: new clients are served.
+    #[test]
+    fn reading_resumes_after_stop() {
+        let socket = loopback_socket();
+        let server = socket.local_addr().unwrap();
+        let a = Running::start(socket, 0x0c0c, "A");
+        a.handle.stop_reading().unwrap();
+        let wait_reading = |want: bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while a.handle.reading.load(Ordering::Acquire) != want {
+                assert!(Instant::now() < deadline, "reading never became {want}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_reading(false);
+        a.handle.resume_reading().unwrap();
+        wait_reading(true);
+        let mut client = H3Client::connect(server);
+        assert_eq!(client.get("/back"), (200, "A:/back".into()));
+        a.stop();
     }
 
     /// `close_all` sends every client an application `CONNECTION_CLOSE`

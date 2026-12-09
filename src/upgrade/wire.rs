@@ -33,7 +33,9 @@ pub(crate) const MAGIC: &[u8; 8] = b"HTTPSDUP";
 /// * `0x0102` — adds the `HELLO` feature flags ([`FEATURE_QUIC`]) and the
 ///   HTTP/3 frames: [`QUIC_GENERATION`](kind::QUIC_GENERATION),
 ///   [`QUIC_DGRAM`](kind::QUIC_DGRAM) and [`QUIC_CONN`](kind::QUIC_CONN).
-pub(crate) const PROTO_VERSION: u16 = 0x0102;
+/// * `0x0103` — adds [`ABORT`](kind::ABORT) (spawn mode: the new process
+///   gives up during the old one's probation).
+pub(crate) const PROTO_VERSION: u16 = 0x0103;
 /// The first protocol version whose receivers take [`CONN`](kind::CONN) frames.
 pub(crate) const PROTO_CONNS: u16 = 0x0101;
 /// `HELLO` feature flag: the sender moves HTTP/3 (QUIC) connections — as the
@@ -86,6 +88,12 @@ pub(crate) mod kind {
     /// It carries traffic secrets. A receiver that skips it loses the
     /// connection (the client times out and reconnects).
     pub(crate) const QUIC_CONN: u8 = 9;
+    /// new → old (since 0x0103, spawn mode): the new process cannot take
+    /// over after all; the payload is a UTF-8 reason. Before `READY`, or
+    /// during the old process's probation after it, the old process resumes
+    /// serving and stops the new one; later it is ignored. An old process
+    /// that does not know it skips it.
+    pub(crate) const ABORT: u8 = 10;
 }
 
 /// A byte buffer that may hold connection secrets (an exported TLS state):
