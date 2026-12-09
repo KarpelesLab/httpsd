@@ -284,6 +284,7 @@ fn wait_for_generation(setup: &Setup, generation: &str) {
 
 /// Spawn the new process alongside the in-process old server; its PID.
 fn spawn_new(setup: &Setup, upgrade: &Upgrade) -> u32 {
+    upgrade.set_probation(Duration::ZERO);
     let pid = Arc::new(std::sync::Mutex::new(0));
     let slot = Arc::clone(&pid);
     upgrade

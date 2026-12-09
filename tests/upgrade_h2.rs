@@ -528,6 +528,7 @@ fn served_by(conn: &mut H2, generation: &str, pid: u32) {
 #[test]
 fn spawn_moves_open_h2_connections() {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     let (port, old) = start_local(|port| {
         let upgrade = upgrade.clone();
         std::thread::spawn(move || serve("gen1", port, upgrade))

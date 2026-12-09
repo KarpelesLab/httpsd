@@ -532,6 +532,7 @@ fn assert_no_refusal(ok: &[String], errors: &[String]) {
 /// connections keep being answered throughout.
 fn spawn_moves_open_connections(old: Rt, new: Rt, tls: bool) {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     let (port, old_server) = start_local(tls, |port| {
         let upgrade = upgrade.clone();
         std::thread::spawn(move || serve("gen1", port, upgrade, tls, old))
@@ -1048,6 +1049,7 @@ mod h2 {
     /// the handover both carry on with the new process.
     fn spawn_moves_open_h2_connections(old: Rt, new: Rt) {
         let upgrade = Upgrade::new();
+        upgrade.set_probation(Duration::ZERO);
         let (port, old_server) = start_local(true, |port| {
             let upgrade = upgrade.clone();
             std::thread::spawn(move || serve("gen1", port, upgrade, true, old))

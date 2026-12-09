@@ -388,6 +388,7 @@ fn start_local(upgrade: &Upgrade) -> (SocketAddr, std::thread::JoinHandle<httpsd
 /// process's PID.
 fn spawn_new(upgrade: &Upgrade, port: u16) -> std::thread::JoinHandle<u32> {
     let upgrade = upgrade.clone();
+    upgrade.set_probation(Duration::ZERO);
     std::thread::spawn(move || {
         let mut pid = 0;
         upgrade

@@ -244,6 +244,7 @@ fn wait_for_generation_on(addr: SocketAddr, tls: bool, generation: &str) {
 #[test]
 fn spawn_handover_refuses_no_connection() {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     let (port, old) = start_local(false, |port| {
         let upgrade = upgrade.clone();
         std::thread::spawn(move || serve("gen1", port, upgrade, false))
@@ -294,6 +295,7 @@ fn spawn_handover_refuses_no_connection() {
 #[test]
 fn failed_spawn_keeps_the_old_server_serving() {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     upgrade.set_ready_timeout(Duration::from_secs(5));
     let (port, _old) = start_local(false, |port| {
         let upgrade = upgrade.clone();
@@ -370,6 +372,7 @@ fn exec_handover_keeps_pid_and_refuses_no_connection() {
 #[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
 fn spawn_handover_from(run_old: fn(Server) -> httpsd::Result<()>) {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     let (port, old) = start_local(false, |port| {
         let server = Server::bind(("127.0.0.1", port))
             .unwrap()
@@ -613,6 +616,7 @@ fn slow_body(generation: &str, pid: u32) -> String {
 /// process — same TCP (and TLS) connection, next request answered by it.
 fn spawn_moves_open_connections(tls: bool) {
     let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::ZERO);
     let (port, old) = start_local(tls, |port| {
         let upgrade = upgrade.clone();
         std::thread::spawn(move || serve("gen1", port, upgrade, tls))
