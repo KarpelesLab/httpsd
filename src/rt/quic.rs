@@ -23,8 +23,9 @@
 //! The event loop can be steered through a [`LoopHandle`] (see [`control`] and
 //! [`run_with`]): inject forwarded datagrams, stop reading the shared socket,
 //! export every quiescent connection ([`export_conn`]) to a sink, import a
-//! connection exported by another process ([`import_conn`]), and refuse new
-//! requests so busy connections quiesce. Without a handle the loop behaves
+//! connection exported by another process ([`import_conn`]), refuse new
+//! requests so busy connections quiesce, and close every connection it gives
+//! up on (so its client reconnects at once). Without a handle the loop behaves
 //! exactly as a plain HTTP/3 server.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -400,6 +401,7 @@ enum Command {
     StopReading,
     ExportQuiescent(Sender<ConnBlob>),
     RefuseNewRequests,
+    CloseAll(Sender<()>),
 }
 
 /// Steers a running event loop from any thread. Cheap to clone.
@@ -523,6 +525,16 @@ impl LoopHandle {
         self.send(Command::RefuseNewRequests)
     }
 
+    /// Close every connection the loop holds (`CONNECTION_CLOSE` with
+    /// `H3_NO_ERROR`), so their clients reconnect at once instead of waiting
+    /// for their idle timeout; for a handover that gives up on them. The
+    /// receiver yields once the close frames were sent.
+    pub(crate) fn close_all(&self) -> Result<Receiver<()>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::CloseAll(tx))?;
+        Ok(rx)
+    }
+
     /// Adopt a connection exported by another process. The receiver yields
     /// its peer address, or why the import failed.
     pub(crate) fn import(&self, blob: ConnBlob) -> Result<Receiver<Result<SocketAddr>>> {
@@ -578,6 +590,9 @@ const MAX_CONNS: usize = 4096;
 /// (30s here) — this independent sweep guarantees state is reclaimed even for
 /// connections that never make progress (e.g. a handshake that stalls).
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// HTTP/3 `H3_NO_ERROR` (RFC 9114 §8.1): the application close code for a
+/// connection closed on purpose.
+const H3_NO_ERROR: u64 = 0x100;
 /// CIDs remembered per connection for routing. We advertise
 /// `active_connection_id_limit = 2`, so a client holds at most two of ours at
 /// once; older (retired) ones are forgotten first.
@@ -1097,6 +1112,12 @@ impl Loop {
                 for conn in self.table.conns.values_mut() {
                     conn.h3.refuse_new_requests();
                 }
+            }
+            Command::CloseAll(done) => {
+                for key in self.table.keys() {
+                    let _ = self.drive(key, |conn| conn.quic.close(H3_NO_ERROR, b"").map_err(qerr));
+                }
+                let _ = done.send(());
             }
         }
     }
@@ -2080,6 +2101,28 @@ mod tests {
         assert_eq!(client.get("/three"), (200, "B:/three".into()));
         assert_eq!(b.handle.connection_count(), 1);
         b.stop();
+    }
+
+    /// `close_all` sends every client an application `CONNECTION_CLOSE`
+    /// (`H3_NO_ERROR`), so it gives up at once rather than at its idle
+    /// timeout.
+    #[test]
+    fn close_all_tells_clients() {
+        let socket = loopback_socket();
+        let server = socket.local_addr().unwrap();
+        let a = Running::start(socket, 0x0c0c, "A");
+        let mut client = H3Client::connect(server);
+        assert_eq!(client.get("/one"), (200, "A:/one".into()));
+        a.handle
+            .close_all()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        client.pump_until(|c| c.quic.close_info().is_some());
+        let info = client.quic.close_info().unwrap();
+        assert_eq!(info.initiator, purecrypto::quic::CloseInitiator::Peer);
+        assert_eq!(info.error_code, H3_NO_ERROR);
+        a.stop();
     }
 
     /// A connection still handshaking is not exported.
