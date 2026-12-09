@@ -542,8 +542,9 @@ mod handover {
                 }
                 // Decoded with default settings; `import_engine` applies the
                 // importing server's.
+                // HTTP/2 is only ever negotiated over TLS.
                 #[cfg(feature = "h2")]
-                ENGINE_H2 => EngineState::H2(Box::new(H2Conn::import_state(
+                ENGINE_H2 if tls.is_some() => EngineState::H2(Box::new(H2Conn::import_state(
                     c.bytes()?,
                     Limits::default(),
                     None,
