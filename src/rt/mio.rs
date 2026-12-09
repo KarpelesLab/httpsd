@@ -41,7 +41,7 @@ struct Wakeups {
     /// Connections to service on the next [`WAKER`] event.
     pending: Mutex<Vec<Token>>,
     /// Connections handed over by the previous process, to adopt.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     adopted: Mutex<Vec<crate::upgrade::Adopted>>,
 }
 
@@ -58,7 +58,7 @@ impl Wakeups {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     fn adopt(&self, adopted: crate::upgrade::Adopted) {
         self.adopted
             .lock()
@@ -67,7 +67,7 @@ impl Wakeups {
         let _ = self.waker.wake();
     }
 
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     fn take_adopted(&self) -> Vec<crate::upgrade::Adopted> {
         std::mem::take(&mut *self.adopted.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -187,7 +187,7 @@ impl Conn {
     /// Hand the connection over to the new process if it is at a quiescent
     /// point: nothing left to write, the session idle between requests. On
     /// `true` the new process owns it: drop it without writing again.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     fn hand_off(&self, port: &Port) -> bool {
         use std::os::fd::AsFd;
         if self.pending_out() || self.read_closed {
@@ -225,7 +225,7 @@ pub(crate) fn run(
     let wakeups = Arc::new(Wakeups {
         waker: Waker::new(poll.registry(), WAKER)?,
         pending: Mutex::new(Vec::new()),
-        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        #[cfg(all(unix, feature = "upgrade"))]
         adopted: Mutex::new(Vec::new()),
     });
     // React to a shutdown (or an upgrade taking over) at once rather than at
@@ -238,12 +238,12 @@ pub(crate) fn run(
     };
     // Connections handed over by the previous process arrive on its thread:
     // queue them and wake the loop to adopt them.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     if let Some(port) = &port {
         let wakeups = Arc::clone(&wakeups);
         port.attach(Arc::new(move |adopted| wakeups.adopt(adopted)));
     }
-    #[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+    #[cfg(not(all(unix, feature = "upgrade")))]
     let _ = port;
     let mut events = Events::with_capacity(1024);
     let mut conns: HashMap<Token, Conn> = HashMap::new();
@@ -266,7 +266,7 @@ pub(crate) fn run(
         if shutdown.is_triggered() && drain_deadline.is_none() {
             drain_deadline = Some(Instant::now() + common::SHUTDOWN_GRACE);
             // No more handed-over connections: later ones are closed.
-            #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+            #[cfg(all(unix, feature = "upgrade"))]
             if let Some(port) = &port {
                 port.detach();
                 // Some may have been queued just before.
@@ -355,7 +355,7 @@ pub(crate) fn run(
                     for token in wakeups.take() {
                         handle_conn(token, false, &poll, &mut conns);
                     }
-                    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+                    #[cfg(all(unix, feature = "upgrade"))]
                     adopt_queued(
                         &poll,
                         &cfg,
@@ -375,7 +375,7 @@ pub(crate) fn run(
         // reached a quiescent point (or close them all once an exec handover
         // runs out of time). Busy ones are retried after their next event;
         // the drain clamp above wakes the loop for the deadline.
-        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        #[cfg(all(unix, feature = "upgrade"))]
         if draining && let Some(port) = &port {
             migrate(&poll, &mut conns, port);
         }
@@ -390,7 +390,7 @@ pub(crate) fn run(
 
 /// Upgrade in progress: hand over the connections that can go now, or close
 /// them all when an exec handover's deadline has passed.
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn migrate(poll: &Poll, conns: &mut HashMap<Token, Conn>, port: &Port) {
     use crate::upgrade::Migration;
     let gone: Vec<Token> = match port.status() {
@@ -414,7 +414,7 @@ fn migrate(poll: &Poll, conns: &mut HashMap<Token, Conn>, port: &Port) {
 /// Adopt the connections handed over by the previous process that are
 /// waiting: rebuild each session and let it carry on in this loop.
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn adopt_queued(
     poll: &Poll,
     cfg: &SessionConfig,
@@ -471,7 +471,7 @@ fn adopt_queued(
 
 /// Rebuild the session of a connection handed over by the previous process,
 /// under this server's TLS mode (which must match the connection's).
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn import_session(
     cfg: &SessionConfig,
     #[cfg(feature = "tls")] tls: &Option<ReloadableAcceptor>,

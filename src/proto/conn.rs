@@ -550,7 +550,11 @@ impl H1Conn {
 
 /// An [`H1Conn`]'s state at a quiescent point, for a live connection handover
 /// (see [`H1Conn::export_idle`]).
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(
+    unix,
+    feature = "upgrade",
+    any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct H1Idle {
     /// Received plaintext not yet consumed: the start of the next request (a
@@ -560,7 +564,11 @@ pub(crate) struct H1Idle {
     pub(crate) interim_sent: bool,
 }
 
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(
+    unix,
+    feature = "upgrade",
+    any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+))]
 impl H1Conn {
     /// Capture the connection between two requests — no request awaiting a
     /// response, no response bytes queued or body being sent, not closing —

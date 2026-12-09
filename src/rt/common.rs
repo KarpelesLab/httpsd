@@ -53,7 +53,7 @@ impl PeerLimiter {
     }
 }
 
-#[cfg(all(feature = "rt-threadpool", unix, feature = "upgrade"))]
+#[cfg(all(unix, feature = "upgrade"))]
 impl PeerLimiter {
     /// Count a connection from `ip` even past the cap: one handed over from
     /// the previous process, which already admitted it.

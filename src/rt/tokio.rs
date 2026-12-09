@@ -30,9 +30,9 @@ use crate::tls::ReloadableAcceptor;
 
 /// A connection handed over by the previous process (never any without
 /// handover support).
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 type Adopted = crate::upgrade::Adopted;
-#[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(not(all(unix, feature = "upgrade")))]
 type Adopted = ();
 
 /// Global ceiling on connections served concurrently. Every accept spawns an
@@ -52,7 +52,7 @@ struct Shared {
     /// an upgrade taking over).
     triggered: watch::Receiver<bool>,
     /// Seamless-upgrade connection handover for the listener, if any.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     port: Option<Port>,
 }
 
@@ -84,7 +84,7 @@ pub(crate) async fn run(
         trigger_tx.send_replace(true);
     }
 
-    #[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+    #[cfg(not(all(unix, feature = "upgrade")))]
     let _ = port;
     let shared = Arc::new(Shared {
         cfg,
@@ -92,18 +92,15 @@ pub(crate) async fn run(
         tls,
         inflight: AtomicUsize::new(0),
         triggered: triggered.clone(),
-        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        #[cfg(all(unix, feature = "upgrade"))]
         port,
     });
 
     // Connections handed over by the previous process arrive on its thread;
     // the accept loop turns each into a task.
-    #[cfg_attr(
-        not(all(unix, feature = "upgrade", feature = "rt-threadpool")),
-        allow(unused_variables)
-    )]
+    #[cfg_attr(not(all(unix, feature = "upgrade")), allow(unused_variables))]
     let (adopt_tx, mut adopt_rx) = mpsc::unbounded_channel::<Adopted>();
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     if let Some(port) = &shared.port {
         port.attach(Arc::new(move |adopted| {
             let _ = adopt_tx.send(adopted);
@@ -166,7 +163,7 @@ pub(crate) async fn run(
 
     // No more handed-over connections (later ones are closed); take in those
     // already queued: they are handed on, or served, like ours.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     if let Some(port) = &shared.port {
         port.detach();
     }
@@ -184,7 +181,7 @@ pub(crate) async fn run(
 }
 
 /// Serve a connection handed over by the previous process in a task of its own.
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn spawn_adopted(adopted: Adopted, shared: &Arc<Shared>, limiter: &Arc<common::PeerLimiter>) {
     // Already admitted by the previous process: counted, never shed.
     let guard = limiter.admit_always(adopted.stream.peer_addr().ok().map(|a| a.ip()));
@@ -202,7 +199,7 @@ fn spawn_adopted(adopted: Adopted, shared: &Arc<Shared>, limiter: &Arc<common::P
     });
 }
 
-#[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(not(all(unix, feature = "upgrade")))]
 fn spawn_adopted((): Adopted, _: &Arc<Shared>, _: &Arc<common::PeerLimiter>) {}
 
 async fn serve(stream: TcpStream, shared: &Shared) -> Result<()> {
@@ -213,7 +210,7 @@ async fn serve(stream: TcpStream, shared: &Shared) -> Result<()> {
 
 /// Rebuild a handed-over connection's session (under this server's TLS mode,
 /// which must match) and carry on where the previous process stopped.
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 async fn serve_adopted(adopted: Adopted, shared: &Shared) -> Result<()> {
     use crate::error::Error;
     let session = {
@@ -248,7 +245,7 @@ async fn serve_adopted(adopted: Adopted, shared: &Shared) -> Result<()> {
 /// to keep serving it, `Some(true)` once it was handed over (drop it without
 /// writing again), `Some(false)` to close it (an exec handover past its
 /// deadline).
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn handover(shared: &Shared, stream: &TcpStream, session: &Session) -> Option<bool> {
     use crate::upgrade::Migration;
     use std::os::fd::AsFd;
@@ -268,7 +265,7 @@ fn handover(shared: &Shared, stream: &TcpStream, session: &Session) -> Option<bo
 
 /// Resolves when a connection should look at the handover again: when the
 /// shutdown is triggered, then at the migration deadline (if any).
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 async fn handover_wake(triggered: &mut watch::Receiver<bool>, shared: &Shared) {
     if !*triggered.borrow() {
         if triggered.wait_for(|t| *t).await.is_err() {
@@ -284,17 +281,17 @@ async fn handover_wake(triggered: &mut watch::Receiver<bool>, shared: &Shared) {
     }
 }
 
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(unix, feature = "upgrade"))]
 fn has_port(shared: &Shared) -> bool {
     shared.port.is_some()
 }
 
-#[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(not(all(unix, feature = "upgrade")))]
 async fn handover_wake(_: &mut watch::Receiver<bool>, _: &Shared) {
     std::future::pending().await
 }
 
-#[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(not(all(unix, feature = "upgrade")))]
 fn has_port(_: &Shared) -> bool {
     false
 }
@@ -334,13 +331,13 @@ async fn drive(
         let wake = Arc::clone(&wake);
         session.set_waker(move || wake.notify_one());
     }
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(unix, feature = "upgrade"))]
     if resumed {
         // Serve whatever complete request it carried along.
         session.resume();
         flush(&mut stream, &mut session).await?;
     }
-    #[cfg(not(all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+    #[cfg(not(all(unix, feature = "upgrade")))]
     let _ = resumed;
     let mut triggered = shared.triggered.clone();
     let watch_handover = has_port(shared);
@@ -359,7 +356,7 @@ async fn drive(
     loop {
         // Everything queued has been written: if an upgrade is under way and
         // the session is idle, this is where the connection moves.
-        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        #[cfg(all(unix, feature = "upgrade"))]
         match handover(shared, &stream, &session) {
             None => {}
             Some(true) => return Ok(()),

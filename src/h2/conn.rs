@@ -13,9 +13,23 @@ use compcol::hpack::{
 };
 
 use super::frame::{self, CLIENT_PREFACE, FrameHeader, errcode, flag, ftype, settings};
-#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(any(
+    test,
+    all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    )
+))]
 use super::handover;
-#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(any(
+    test,
+    all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    )
+))]
 use crate::error::{Error, Result};
 use crate::proto::{
     Avail, Body, Headers, Limits, Method, OutBody, Request, RequestHead, Response, StatusCode,
@@ -956,7 +970,14 @@ impl H2Conn {
 /// container). Every v1 field is required; tags added later within v1 must set
 /// [`CRITICAL`](super::handover::CRITICAL) if ignoring them would change what
 /// goes on the wire.
-#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(any(
+    test,
+    all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    )
+))]
 mod tag {
     pub const HPACK_ENC: u16 = 1;
     pub const HPACK_DEC: u16 = 2;
@@ -1016,7 +1037,14 @@ mod tag {
 /// lowers `max_header_bytes`, the peer still believes the advertised
 /// MAX_HEADER_LIST_SIZE (carried for reference); the lower limit is enforced
 /// anyway, exactly as an advisory setting allows.
-#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
+#[cfg(any(
+    test,
+    all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    )
+))]
 impl H2Conn {
     /// Whether this connection is at a safe point to hand over.
     ///
@@ -1178,7 +1206,11 @@ impl H2Conn {
     /// it had been [imported](Self::import_state) with `limits` and
     /// `server_name`. Lets a blob be validated (decoded) before the importing
     /// server's configuration is at hand.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    ))]
     pub(crate) fn adopt_config(&mut self, limits: Limits, server_name: Option<String>) {
         self.hpack_dec
             .set_max_header_list_size(decoded_list_cap(&limits));

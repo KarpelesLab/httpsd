@@ -576,20 +576,18 @@ impl TcpRole {
     }
 }
 
-/// The connection-handover port of the event-loop runtimes (tokio, mio). Open
-/// connections move across upgrades where sessions can be exported, which the
-/// session layer currently builds along with `rt-threadpool`; elsewhere there
-/// is never a port.
+/// The connection-handover port of the event-loop runtimes (tokio, mio):
+/// open connections move across upgrades; without upgrade support there is
+/// never a port.
 #[cfg(all(
     unix,
     feature = "upgrade",
-    feature = "rt-threadpool",
     any(feature = "rt-tokio", feature = "rt-mio")
 ))]
 pub(crate) type LoopPort = crate::upgrade::ConnPort;
 #[cfg(all(
     any(feature = "rt-tokio", feature = "rt-mio"),
-    not(all(unix, feature = "upgrade", feature = "rt-threadpool"))
+    not(all(unix, feature = "upgrade"))
 ))]
 pub(crate) type LoopPort = std::convert::Infallible;
 
@@ -641,16 +639,9 @@ impl Run {
         role: TcpRole,
         addrs: &[std::net::SocketAddr],
     ) -> Result<(std::net::TcpListener, Option<LoopPort>)> {
-        #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+        #[cfg(all(unix, feature = "upgrade"))]
         if let Some(guard) = &self.guard {
             return guard.tcp_listener(role.upgrade_role(), addrs, true);
-        }
-        #[cfg(all(unix, feature = "upgrade", not(feature = "rt-threadpool")))]
-        if let Some(guard) = &self.guard {
-            return Ok((
-                guard.tcp_listener(role.upgrade_role(), addrs, false)?.0,
-                None,
-            ));
         }
         let _ = role;
         Ok((std::net::TcpListener::bind(addrs)?, None))

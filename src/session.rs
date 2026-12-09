@@ -396,7 +396,11 @@ impl Session {
 /// unchanged, and an older importer that predates it refuses engine 2 and
 /// closes that connection — the client then reconnects, as after any idle
 /// connection close.
-#[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(
+    unix,
+    feature = "upgrade",
+    any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+))]
 mod handover {
     use super::*;
     use crate::proto::H1Idle;
@@ -647,7 +651,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix, feature = "upgrade", feature = "rt-threadpool"))]
+#[cfg(all(
+    test,
+    unix,
+    feature = "upgrade",
+    any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+))]
 mod handover_tests {
     use super::*;
 

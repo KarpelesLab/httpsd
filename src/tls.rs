@@ -165,7 +165,11 @@ impl TlsAcceptor {
     /// Rebuild an established connection exported by [`TlsStream::export`]
     /// (typically in the process this one replaced), under this acceptor's
     /// configuration. `state` holds the connection's keys.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    ))]
     pub(crate) fn import(&self, state: &[u8]) -> Result<TlsStream> {
         let conn = Connection::import_established(state, &self.config).map_err(tls_err)?;
         Ok(TlsStream { conn })
@@ -375,7 +379,11 @@ impl TlsStream {
     /// complete and the engine is quiescent: no partial record buffered, all
     /// output popped, all plaintext received. The returned state holds the
     /// traffic secrets; it is wiped on drop.
-    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    #[cfg(all(
+        unix,
+        feature = "upgrade",
+        any(feature = "rt-threadpool", feature = "rt-mio", feature = "rt-tokio")
+    ))]
     pub(crate) fn export(&self) -> Result<purecrypto::tls::ExportedState> {
         self.conn.export_established().map_err(tls_err)
     }
