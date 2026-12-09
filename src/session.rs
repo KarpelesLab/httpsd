@@ -385,11 +385,17 @@ impl Session {
 /// format u8 (= 1) ‖ engine u8 ‖ transport u8 ‖ [tls-state-length u32 ‖ tls-state]
 ///   ‖ engine state
 /// engine 1 (HTTP/1): flags u8 (bit 0: `100 Continue` sent) ‖ input-length u32 ‖ input
+/// engine 2 (HTTP/2, always over TLS): h2-state-length u32 ‖ h2-state
+///   (the self-describing, versioned `H2Conn` handover blob)
 /// transport: 0 plain, 1 TLS (then the purecrypto exported state follows)
 /// ```
 ///
 /// Trailing bytes are ignored, so later versions may append fields; an unknown
-/// format, engine or transport makes the importer close the connection.
+/// format, engine or transport makes the importer close the connection. HTTP/2
+/// (engine 2) was added without a format bump: what HTTP/1 writes is
+/// unchanged, and an older importer that predates it refuses engine 2 and
+/// closes that connection — the client then reconnects, as after any idle
+/// connection close.
 #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
 mod handover {
     use super::*;
@@ -398,8 +404,7 @@ mod handover {
 
     const FORMAT: u8 = 1;
     const ENGINE_H1: u8 = 1;
-    // Reserved for HTTP/2 once `H2Conn` can export its state.
-    #[allow(dead_code)]
+    #[cfg(feature = "h2")]
     const ENGINE_H2: u8 = 2;
     const TRANSPORT_PLAIN: u8 = 0;
     const TRANSPORT_TLS: u8 = 1;
@@ -411,10 +416,23 @@ mod handover {
     const MAX_CARRIED_INPUT: usize = 256 * 1024;
 
     /// The application protocol's exported state.
-    #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum EngineState {
         H1(H1Idle),
-        // H2(...) — plug in `H2Conn`'s export here, tagged `ENGINE_H2`.
+        /// An HTTP/2 connection, already decoded (and so validated) from its
+        /// blob; it takes the importing server's configuration on import.
+        #[cfg(feature = "h2")]
+        H2(Box<H2Conn>),
+    }
+
+    impl std::fmt::Debug for EngineState {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                EngineState::H1(idle) => f.debug_tuple("H1").field(idle).finish(),
+                // The HPACK tables may hold credentials: never print them.
+                #[cfg(feature = "h2")]
+                EngineState::H2(_) => f.write_str("H2(..)"),
+            }
+        }
     }
 
     /// A decoded handover state; `tls` borrows the TLS secrets from the
@@ -437,16 +455,36 @@ mod handover {
         /// it can go on serving. Once another process has taken it over, it
         /// must never be written to again.
         pub(crate) fn export_state(&self) -> Option<SecretBuf> {
-            let h1 = match self.engine.as_ref()? {
-                Engine::H1(conn) => conn.export_idle()?,
-                // HTTP/2 connections are not exportable yet: `H2Conn` has no
-                // state export. Encode it here under `ENGINE_H2` once it does.
+            // The engine's part first: it decides whether this is a quiescent
+            // point at all, and is cheaper to check than the TLS export.
+            let (engine_tag, engine_state) = match self.engine.as_ref()? {
+                Engine::H1(conn) => {
+                    let h1 = conn.export_idle()?;
+                    if h1.input.len() > MAX_CARRIED_INPUT {
+                        return None;
+                    }
+                    let mut out = SecretBuf::with_capacity(1 + 4 + h1.input.len());
+                    out.push(if h1.interim_sent { H1_INTERIM_SENT } else { 0 });
+                    out.extend_from_slice(&(h1.input.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&h1.input);
+                    (ENGINE_H1, out)
+                }
+                // Idle (no stream in any state), our SETTINGS acknowledged,
+                // every frame taken by `to_send` and nothing unparsed: see
+                // `H2Conn::is_quiescent`. A peer that never acknowledges our
+                // SETTINGS never gets here and stays with this process.
                 #[cfg(feature = "h2")]
-                Engine::H2(_) => return None,
+                Engine::H2(conn) => {
+                    let mut blob = conn.export_state().ok()?;
+                    // The HPACK tables may hold cookies or credentials.
+                    // (`export_state` caps the blob far below 4 GiB.)
+                    let mut out = SecretBuf::with_capacity(4 + blob.len());
+                    out.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&blob);
+                    crate::upgrade::wire::wipe(&mut blob);
+                    (ENGINE_H2, out)
+                }
             };
-            if h1.input.len() > MAX_CARRIED_INPUT {
-                return None;
-            }
             #[cfg(feature = "tls")]
             let tls = match &self.transport {
                 Transport::Plain => None,
@@ -465,9 +503,9 @@ mod handover {
             let tls_bytes: Option<&[u8]> = None;
 
             let mut out = SecretBuf::with_capacity(
-                3 + tls_bytes.map_or(0, |t| 4 + t.len()) + 1 + 4 + h1.input.len(),
+                3 + tls_bytes.map_or(0, |t| 4 + t.len()) + engine_state.len(),
             );
-            out.extend_from_slice(&[FORMAT, ENGINE_H1]);
+            out.extend_from_slice(&[FORMAT, engine_tag]);
             match tls_bytes {
                 None => out.push(TRANSPORT_PLAIN),
                 Some(t) => {
@@ -476,9 +514,7 @@ mod handover {
                     out.extend_from_slice(t);
                 }
             }
-            out.push(if h1.interim_sent { H1_INTERIM_SENT } else { 0 });
-            out.extend_from_slice(&(h1.input.len() as u32).to_be_bytes());
-            out.extend_from_slice(&h1.input);
+            out.extend_from_slice(&engine_state);
             Some(out)
         }
 
@@ -504,6 +540,14 @@ mod handover {
                         interim_sent: flags & H1_INTERIM_SENT != 0,
                     })
                 }
+                // Decoded with default settings; `import_engine` applies the
+                // importing server's.
+                #[cfg(feature = "h2")]
+                ENGINE_H2 => EngineState::H2(Box::new(H2Conn::import_state(
+                    c.bytes()?,
+                    Limits::default(),
+                    None,
+                )?)),
                 _ => return Err(bad("unknown connection protocol")),
             };
             Ok(Imported { engine, tls })
@@ -536,6 +580,11 @@ mod handover {
                     let mut conn = Session::new_h1(&self.cfg);
                     conn.import_idle(idle);
                     self.engine = Some(Engine::H1(conn));
+                }
+                #[cfg(feature = "h2")]
+                EngineState::H2(mut conn) => {
+                    conn.adopt_config(self.cfg.limits, self.cfg.server_name.clone());
+                    self.engine = Some(Engine::H2(conn));
                 }
             }
         }
@@ -633,13 +682,17 @@ mod handover_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "h2"), allow(irrefutable_let_patterns))]
     fn carried_complete_request_is_served_on_resume() {
         let mut old = Session::plain(echo("old"));
         old.received(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let _ = old.to_send().unwrap();
         // Simulate a request that arrived complete but was not parsed yet.
         let state = old.export_state().unwrap();
-        let handover::EngineState::H1(mut idle) = Session::decode_state(&state).unwrap().engine;
+        let handover::EngineState::H1(mut idle) = Session::decode_state(&state).unwrap().engine
+        else {
+            panic!("an HTTP/1 session exports an HTTP/1 state");
+        };
         idle.input = b"GET /c HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
         let mut new = Session::import_plain(echo("new"), handover::EngineState::H1(idle));
         new.resume();
@@ -666,7 +719,9 @@ mod handover_tests {
         bad[0] = 99; // unknown format
         assert!(Session::decode_state(&bad).is_err());
         let mut bad = state.to_vec();
-        bad[1] = 2; // HTTP/2: not importable (yet)
+        bad[1] = 3; // an unknown protocol
+        assert!(Session::decode_state(&bad).is_err());
+        bad[1] = 2; // HTTP/2, but the rest is an HTTP/1 state
         assert!(Session::decode_state(&bad).is_err());
         s.received(b"GET").unwrap();
         // Trailing fields from a newer exporter are ignored.
@@ -777,5 +832,179 @@ mod handover_tests {
         server.received(&wire[wire.len() / 2..]).unwrap();
         let _ = server.to_send().unwrap();
         assert!(server.export_state().is_some());
+    }
+
+    /// A tiny HTTP/2-over-TLS client driving sessions in memory.
+    #[cfg(feature = "h2")]
+    struct H2Client {
+        tls: purecrypto::tls::Connection,
+        enc: compcol::hpack::HpackEncoder,
+        dec: compcol::hpack::HpackDecoder,
+    }
+
+    /// A frame: (type, flags, stream id, payload).
+    #[cfg(feature = "h2")]
+    type Frame = (u8, u8, u32, Vec<u8>);
+
+    #[cfg(feature = "h2")]
+    impl H2Client {
+        fn frame(ty: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+            let mut f = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+            f.extend_from_slice(&[ty, flags]);
+            f.extend_from_slice(&sid.to_be_bytes());
+            f.extend_from_slice(payload);
+            f
+        }
+
+        /// Handshake with `server` (ALPN h2), then send the preface and our
+        /// SETTINGS; the server's SETTINGS are left unacknowledged.
+        fn connect(server: &mut Session) -> H2Client {
+            use purecrypto::rng::OsRng;
+            use purecrypto::tls::{Config, Connection};
+            let cfg = Config::builder()
+                .rng(Arc::new(OsRng))
+                .tls_only()
+                .verify_certificates(false)
+                .server_name("localhost")
+                .alpn(vec![b"h2".to_vec()])
+                .build();
+            let mut tls = Connection::client(&cfg).unwrap();
+            for _ in 0..32 {
+                let to_server = tls.pop().unwrap_or_default();
+                if !to_server.is_empty() {
+                    server.received(&to_server).unwrap();
+                }
+                let to_client = server.to_send().unwrap();
+                if !to_client.is_empty() {
+                    tls.feed(&to_client).unwrap();
+                }
+                if tls.is_handshake_complete() && !server.handshaking() {
+                    break;
+                }
+            }
+            let mut c = H2Client {
+                tls,
+                enc: compcol::hpack::HpackEncoder::new(),
+                dec: compcol::hpack::HpackDecoder::default(),
+            };
+            let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            hello.extend(Self::frame(4, 0, 0, &[]));
+            let frames = c.exchange(server, &hello);
+            // The server's SETTINGS (not an ACK) came back.
+            assert!(frames.iter().any(|f| f.0 == 4 && f.1 & 1 == 0));
+            c
+        }
+
+        /// Send `wire`, return the frames the server answered with.
+        fn exchange(&mut self, server: &mut Session, wire: &[u8]) -> Vec<Frame> {
+            self.tls.send(wire).unwrap();
+            server.received(&self.tls.pop().unwrap()).unwrap();
+            self.tls.feed(&server.to_send().unwrap()).unwrap();
+            let mut plain = Vec::new();
+            loop {
+                let chunk = self.tls.recv().unwrap_or_default();
+                if chunk.is_empty() {
+                    break;
+                }
+                plain.extend_from_slice(&chunk);
+            }
+            let mut frames = Vec::new();
+            let mut rest = &plain[..];
+            while rest.len() >= 9 {
+                let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+                let sid = u32::from_be_bytes(rest[5..9].try_into().unwrap()) & 0x7fff_ffff;
+                frames.push((rest[3], rest[4], sid, rest[9..9 + len].to_vec()));
+                rest = &rest[9 + len..];
+            }
+            frames
+        }
+
+        /// Acknowledge the server's SETTINGS.
+        fn ack_settings(&mut self, server: &mut Session) {
+            assert!(self.exchange(server, &Self::frame(4, 1, 0, &[])).is_empty());
+        }
+
+        /// A GET on stream `sid` with a custom header the encoder indexes;
+        /// returns the response's `x-resp` header and body.
+        fn get(&mut self, server: &mut Session, sid: u32, path: &str) -> (String, String) {
+            use compcol::hpack::HeaderField;
+            let block = self.enc.encode(&[
+                HeaderField::new(b":method", b"GET"),
+                HeaderField::new(b":scheme", b"https"),
+                HeaderField::new(b":authority", b"localhost"),
+                HeaderField::new(b":path", path.as_bytes()),
+                HeaderField::new(b"x-client", b"client-token-abc"),
+            ]);
+            // HEADERS with END_STREAM | END_HEADERS.
+            let frames = self.exchange(server, &Self::frame(1, 0x5, sid, &block));
+            let (mut x_resp, mut body) = (String::new(), Vec::new());
+            for (ty, _, s, payload) in frames {
+                assert_eq!(s, sid);
+                match ty {
+                    1 => {
+                        for f in self.dec.decode(&payload).unwrap() {
+                            if f.name == b"x-resp" {
+                                x_resp = text(&f.value);
+                            }
+                        }
+                    }
+                    0 => body.extend_from_slice(&payload),
+                    other => panic!("unexpected frame type {other}"),
+                }
+            }
+            (x_resp, text(&body))
+        }
+    }
+
+    /// Echo the request's path and its `x-client` header, with a repeated
+    /// response header so both HPACK dynamic tables fill up.
+    #[cfg(feature = "h2")]
+    fn h2_echo(tag: &'static str) -> SessionConfig {
+        SessionConfig::new(Arc::new(move |req: &Request| {
+            let client = req.headers().get("x-client").unwrap_or("-").to_owned();
+            Response::text(format!("{tag}:{}:{client}", req.path()))
+                .header("x-resp", "server-token-xyz")
+        }))
+    }
+
+    #[cfg(feature = "h2")]
+    #[test]
+    fn h2_session_moves_with_its_hpack_state() {
+        use crate::tls::TlsAcceptor;
+
+        let acceptor = TlsAcceptor::self_signed(&["localhost"]).unwrap();
+        let mut old = Session::tls(h2_echo("old"), acceptor.accept().unwrap());
+        let mut client = H2Client::connect(&mut old);
+        // Our SETTINGS are not acknowledged yet: not a quiescent point.
+        assert!(old.export_state().is_none());
+        client.ack_settings(&mut old);
+        for sid in [1, 3] {
+            let (x, body) = client.get(&mut old, sid, "/a");
+            assert_eq!(x, "server-token-xyz");
+            assert_eq!(body, "old:/a:client-token-abc");
+        }
+
+        let state = old.export_state().expect("idle h2 session");
+        assert_eq!(state[1], 2, "engine tag: HTTP/2");
+        drop(old);
+        let imported = Session::decode_state(&state).unwrap();
+        assert!(format!("{imported:?}").contains("H2(..)"));
+        let tls = acceptor.import(imported.tls.expect("TLS state")).unwrap();
+        let mut new = Session::import_tls(h2_echo("new"), tls, imported.engine);
+        new.resume();
+        assert!(new.to_send().unwrap().is_empty());
+        // Same TLS connection, same HPACK contexts: the request's custom
+        // header is a dynamic-table reference only the old process saw added,
+        // and the response's likewise for the client.
+        for (sid, path) in [(5, "/b"), (7, "/c")] {
+            let (x, body) = client.get(&mut new, sid, path);
+            assert_eq!(x, "server-token-xyz");
+            assert_eq!(body, format!("new:{path}:client-token-abc"));
+        }
+        // And the moved session can move again.
+        assert!(new.export_state().is_some());
+
+        // A truncated HTTP/2 state is refused when decoded.
+        assert!(Session::decode_state(&state[..state.len() - 3]).is_err());
     }
 }

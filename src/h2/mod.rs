@@ -6,6 +6,8 @@
 
 mod conn;
 mod frame;
+// Live connection handover (seamless upgrades) state container.
+#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
 mod handover;
 
 pub use conn::H2Conn;

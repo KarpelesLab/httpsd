@@ -13,7 +13,9 @@ use compcol::hpack::{
 };
 
 use super::frame::{self, CLIENT_PREFACE, FrameHeader, errcode, flag, ftype, settings};
+#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
 use super::handover;
+#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
 use crate::error::{Error, Result};
 use crate::proto::{
     Avail, Body, Headers, Limits, Method, OutBody, Request, RequestHead, Response, StatusCode,
@@ -131,13 +133,10 @@ pub struct H2Conn {
     local_max_concurrent: u32,
     // Carried for handover only (receive windows are not enforced, and the
     // header-list bound is enforced from `limits`).
-    #[cfg_attr(not(test), allow(dead_code))]
     local_initial_window: u32,
-    #[cfg_attr(not(test), allow(dead_code))]
     local_max_header_list: u32,
     /// Connection-level receive window as the peer sees it (what it may still
     /// send before we credit more). Tracked for handover; not enforced.
-    #[cfg_attr(not(test), allow(dead_code))]
     conn_recv_window: i64,
 
     // Peer settings that govern how we send.
@@ -957,6 +956,7 @@ impl H2Conn {
 /// container). Every v1 field is required; tags added later within v1 must set
 /// [`CRITICAL`](super::handover::CRITICAL) if ignoring them would change what
 /// goes on the wire.
+#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
 mod tag {
     pub const HPACK_ENC: u16 = 1;
     pub const HPACK_DEC: u16 = 2;
@@ -1016,7 +1016,7 @@ mod tag {
 /// lowers `max_header_bytes`, the peer still believes the advertised
 /// MAX_HEADER_LIST_SIZE (carried for reference); the lower limit is enforced
 /// anyway, exactly as an advisory setting allows.
-#[cfg_attr(not(test), allow(dead_code))] // wired in by the session layer
+#[cfg(any(test, all(unix, feature = "upgrade", feature = "rt-threadpool")))]
 impl H2Conn {
     /// Whether this connection is at a safe point to hand over.
     ///
@@ -1172,6 +1172,18 @@ impl H2Conn {
         c.reset_before_response = f.u64(tag::RESET_BEFORE_RESPONSE)?;
         debug_assert!(c.is_quiescent());
         Ok(c)
+    }
+
+    /// Switch an imported connection to another configuration, exactly as if
+    /// it had been [imported](Self::import_state) with `limits` and
+    /// `server_name`. Lets a blob be validated (decoded) before the importing
+    /// server's configuration is at hand.
+    #[cfg(all(unix, feature = "upgrade", feature = "rt-threadpool"))]
+    pub(crate) fn adopt_config(&mut self, limits: Limits, server_name: Option<String>) {
+        self.hpack_dec
+            .set_max_header_list_size(decoded_list_cap(&limits));
+        self.limits = limits;
+        self.server_name = server_name;
     }
 }
 

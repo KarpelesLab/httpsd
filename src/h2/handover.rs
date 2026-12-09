@@ -24,10 +24,6 @@
 //!
 //! [`H2Conn::export_state`]: super::H2Conn::export_state
 
-// The export/import entry points are wired in by the session layer's upgrade
-// handover; until then only the tests reach this module.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
