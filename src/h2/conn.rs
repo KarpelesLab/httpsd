@@ -13,6 +13,8 @@ use compcol::hpack::{
 };
 
 use super::frame::{self, CLIENT_PREFACE, FrameHeader, errcode, flag, ftype, settings};
+use super::handover;
+use crate::error::{Error, Result};
 use crate::proto::{
     Avail, Body, Headers, Limits, Method, OutBody, Request, RequestHead, Response, StatusCode,
     Version, request_head,
@@ -119,6 +121,24 @@ pub struct H2Conn {
 
     preface_seen: bool,
     our_settings_sent: bool,
+    /// Whether the peer has acknowledged our initial SETTINGS.
+    our_settings_acked: bool,
+
+    // What we advertised in our initial SETTINGS: the peer holds us to these,
+    // so they travel with a handed-over connection instead of being re-read
+    // from this build's constants.
+    local_max_frame: usize,
+    local_max_concurrent: u32,
+    // Carried for handover only (receive windows are not enforced, and the
+    // header-list bound is enforced from `limits`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    local_initial_window: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    local_max_header_list: u32,
+    /// Connection-level receive window as the peer sees it (what it may still
+    /// send before we credit more). Tracked for handover; not enforced.
+    #[cfg_attr(not(test), allow(dead_code))]
+    conn_recv_window: i64,
 
     // Peer settings that govern how we send.
     peer_initial_window: i64,
@@ -166,21 +186,16 @@ impl H2Conn {
             outbuf: Vec::new(),
             limits,
             server_name,
-            // Hard decoded-size cap inside the decoder, well above our own
-            // `max_header_bytes` check in `finish_headers`: a modest overrun is
-            // still decoded in full (HPACK stays in sync) and reset per stream,
-            // while an expansion bomb is cut off mid-decode and, since the
-            // table may then be out of sync, fails the connection.
-            hpack_dec: HpackDecoder::with_limits(
-                DEFAULT_TABLE_SIZE,
-                limits
-                    .max_header_bytes
-                    .saturating_mul(4)
-                    .max(DEFAULT_MAX_HEADER_LIST_SIZE),
-            ),
+            hpack_dec: HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, decoded_list_cap(&limits)),
             hpack_enc: HpackEncoder::new(),
             preface_seen: false,
             our_settings_sent: false,
+            our_settings_acked: false,
+            local_max_frame: OUR_MAX_FRAME,
+            local_max_concurrent: MAX_CONCURRENT_STREAMS,
+            local_initial_window: OUR_WINDOW,
+            local_max_header_list: u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX),
+            conn_recv_window: DEFAULT_WINDOW,
             peer_initial_window: DEFAULT_WINDOW,
             peer_max_frame: DEFAULT_MAX_FRAME,
             conn_send_window: DEFAULT_WINDOW,
@@ -265,21 +280,25 @@ impl H2Conn {
             &mut self.outbuf,
             &[
                 (settings::ENABLE_PUSH, 0),
-                (settings::MAX_CONCURRENT_STREAMS, MAX_CONCURRENT_STREAMS),
-                (settings::INITIAL_WINDOW_SIZE, OUR_WINDOW),
-                (settings::MAX_FRAME_SIZE, OUR_MAX_FRAME as u32),
+                (settings::MAX_CONCURRENT_STREAMS, self.local_max_concurrent),
+                (settings::INITIAL_WINDOW_SIZE, self.local_initial_window),
+                (settings::MAX_FRAME_SIZE, self.local_max_frame as u32),
                 // Advertise the decoded-header-list bound so conforming peers
                 // never send a header list that expands past our limit. We also
                 // enforce it after HPACK decode (an expansion bomb ignores this).
-                (
-                    settings::MAX_HEADER_LIST_SIZE,
-                    self.limits.max_header_bytes as u32,
-                ),
+                (settings::MAX_HEADER_LIST_SIZE, self.local_max_header_list),
             ],
         );
         // Raise the connection-level receive window from the 65535 default.
-        frame::write_window_update(&mut self.outbuf, 0, OUR_WINDOW - DEFAULT_WINDOW as u32);
+        self.credit_conn(OUR_WINDOW - DEFAULT_WINDOW as u32);
         self.our_settings_sent = true;
+    }
+
+    /// Queue a connection-level WINDOW_UPDATE returning `n` octets of receive
+    /// window to the peer, keeping `conn_recv_window` in step.
+    fn credit_conn(&mut self, n: u32) {
+        frame::write_window_update(&mut self.outbuf, 0, n);
+        self.conn_recv_window += i64::from(n);
     }
 
     fn parse_frames(&mut self) {
@@ -287,7 +306,7 @@ impl H2Conn {
         self.control_acks_this_pass = 0;
         while !self.closed && self.inbuf.len() >= 9 {
             let header = FrameHeader::parse(&self.inbuf[..9]);
-            if header.length > OUR_MAX_FRAME {
+            if header.length > self.local_max_frame {
                 self.conn_error(errcode::FRAME_SIZE_ERROR);
                 return;
             }
@@ -363,6 +382,10 @@ impl H2Conn {
 
     fn on_settings(&mut self, header: &FrameHeader, payload: &[u8]) {
         if header.has(flag::ACK) {
+            // We send exactly one SETTINGS frame, so any ACK acknowledges it.
+            if self.our_settings_sent {
+                self.our_settings_acked = true;
+            }
             return;
         }
         let Some(params) = frame::parse_settings(payload) else {
@@ -517,7 +540,7 @@ impl H2Conn {
             // the stream so its header block can be fed to the HPACK decoder
             // (skipping it would desync the connection's compression state), but
             // mark it `refused`: it is RST_STREAM'd and never delivered.
-            let over_cap = self.streams.len() as u32 >= MAX_CONCURRENT_STREAMS;
+            let over_cap = self.streams.len() as u32 >= self.local_max_concurrent;
             let w = self.peer_initial_window;
             let mut stream = Stream::new(w);
             stream.refused = over_cap;
@@ -665,6 +688,7 @@ impl H2Conn {
         };
         // Whole DATA frame (including padding) counts against flow control.
         let counted = payload.len() as u32;
+        self.conn_recv_window -= i64::from(counted);
 
         // DATA on a stream that already received END_STREAM (half-closed(remote))
         // or was already delivered is a protocol violation (RFC 9113 §5.1): the
@@ -686,7 +710,7 @@ impl H2Conn {
             }
             self.pending_heads.remove(&sid);
             if counted > 0 {
-                frame::write_window_update(&mut self.outbuf, 0, counted);
+                self.credit_conn(counted);
             }
             return;
         }
@@ -711,7 +735,7 @@ impl H2Conn {
             // Return the octets to the connection window only (the stream is
             // gone) so connection-level flow control stays consistent.
             if counted > 0 {
-                frame::write_window_update(&mut self.outbuf, 0, counted);
+                self.credit_conn(counted);
             }
             return;
         }
@@ -719,7 +743,7 @@ impl H2Conn {
         // The stream accepted the data; replenish both windows now (we buffer
         // immediately, so the credit can be returned).
         if counted > 0 {
-            frame::write_window_update(&mut self.outbuf, 0, counted);
+            self.credit_conn(counted);
             frame::write_window_update(&mut self.outbuf, sid, counted);
         }
 
@@ -742,7 +766,7 @@ impl H2Conn {
         self.ready.push_back((sid, req));
         // The ready queue can only outgrow the concurrency cap if the
         // application is not draining it; refuse to buffer without bound.
-        if self.ready.len() > MAX_CONCURRENT_STREAMS as usize {
+        if self.ready.len() > self.local_max_concurrent as usize {
             self.conn_error(errcode::ENHANCE_YOUR_CALM);
         }
     }
@@ -912,6 +936,240 @@ impl H2Conn {
         }
         self.closed = true;
     }
+}
+
+/// Handover blob field tags (see [`handover`](super::handover) for the
+/// container). Every v1 field is required; tags added later within v1 must set
+/// [`CRITICAL`](super::handover::CRITICAL) if ignoring them would change what
+/// goes on the wire.
+mod tag {
+    pub const HPACK_ENC: u16 = 1;
+    pub const HPACK_DEC: u16 = 2;
+    pub const PEER_INITIAL_WINDOW: u16 = 3;
+    pub const PEER_MAX_FRAME: u16 = 4;
+    pub const ENC_TABLE_SIZE: u16 = 5;
+    pub const CONN_SEND_WINDOW: u16 = 6;
+    pub const CONN_RECV_WINDOW: u16 = 7;
+    pub const LAST_PEER_STREAM: u16 = 8;
+    pub const LOCAL_INITIAL_WINDOW: u16 = 9;
+    pub const LOCAL_MAX_FRAME: u16 = 10;
+    pub const LOCAL_MAX_CONCURRENT: u16 = 11;
+    pub const LOCAL_MAX_HEADER_LIST: u16 = 12;
+    pub const PEER_RESETS: u16 = 13;
+    pub const COMPLETED: u16 = 14;
+    pub const STREAMS_OPENED: u16 = 15;
+    pub const RESET_BEFORE_RESPONSE: u16 = 16;
+
+    pub const ALL: &[u16] = &[
+        HPACK_ENC,
+        HPACK_DEC,
+        PEER_INITIAL_WINDOW,
+        PEER_MAX_FRAME,
+        ENC_TABLE_SIZE,
+        CONN_SEND_WINDOW,
+        CONN_RECV_WINDOW,
+        LAST_PEER_STREAM,
+        LOCAL_INITIAL_WINDOW,
+        LOCAL_MAX_FRAME,
+        LOCAL_MAX_CONCURRENT,
+        LOCAL_MAX_HEADER_LIST,
+        PEER_RESETS,
+        COMPLETED,
+        STREAMS_OPENED,
+        RESET_BEFORE_RESPONSE,
+    ];
+}
+
+/// Live handover (seamless binary upgrade): move an idle connection to another
+/// process with its exact protocol state, so the peer notices nothing.
+///
+/// Only connection-level state crosses: a handover happens at a quiescent
+/// point (see [`is_quiescent`](H2Conn::is_quiescent)), where no stream exists.
+/// That is enough for frames on closed streams to be treated as before: this
+/// engine keeps no per-closed-stream records, it ignores WINDOW_UPDATE,
+/// RST_STREAM and DATA for streams it does not hold, and rejects a HEADERS
+/// that would reopen one via `last_peer_stream`, which is carried.
+///
+/// The rapid-reset counters (`peer_resets`, `completed`, `streams_opened`,
+/// `reset_before_response`) are carried, so a handover never restores a
+/// peer's abuse budget. The per-pass control-ACK counter and the CONTINUATION
+/// counter are reset at the start of every parse pass / header block, so they
+/// are meaningless between passes and are not carried.
+///
+/// Config-derived state (`Limits`, server name, the decoder's decoded-size cap)
+/// comes from the importing process, not the blob. If the new configuration
+/// lowers `max_header_bytes`, the peer still believes the advertised
+/// MAX_HEADER_LIST_SIZE (carried for reference); the lower limit is enforced
+/// anyway, exactly as an advisory setting allows.
+#[cfg_attr(not(test), allow(dead_code))] // wired in by the session layer
+impl H2Conn {
+    /// Whether this connection is at a safe point to hand over.
+    ///
+    /// The rule: the connection is open (no GOAWAY sent or received, no
+    /// connection error); the client preface was seen, our SETTINGS were sent
+    /// and the peer acknowledged them; no stream exists in any state (so no
+    /// request is being assembled, awaiting delivery, awaiting or streaming a
+    /// response — `streams`, `ready` and `pending_heads` are all empty and no
+    /// header block / CONTINUATION is in progress); no partial frame is
+    /// buffered in `inbuf` (we refuse rather than carry it: `received()` parses
+    /// every complete frame, so a non-empty `inbuf` means a frame is mid-flight
+    /// and the connection is not idle); and `outbuf` is empty, so every frame we
+    /// produced — including our ACK of the peer's SETTINGS and any PING ACK —
+    /// has been taken by the caller.
+    ///
+    /// The caller must additionally have written everything it took to the
+    /// socket and hold no unprocessed input of its own.
+    pub(crate) fn is_quiescent(&self) -> bool {
+        !self.closed
+            && !self.goaway_sent
+            && self.preface_seen
+            && self.our_settings_sent
+            && self.our_settings_acked
+            && self.streams.is_empty()
+            && self.ready.is_empty()
+            && self.pending_heads.is_empty()
+            && self.continuation_stream.is_none()
+            && self.inbuf.is_empty()
+            && self.outbuf.is_empty()
+    }
+
+    /// Serialize the connection's protocol state for
+    /// [`import_state`](Self::import_state) in another process. Fails unless
+    /// the connection [is quiescent](Self::is_quiescent); the caller should try
+    /// again later (or fall back to draining the connection).
+    ///
+    /// The blob is versioned and self-checking; it holds both HPACK contexts,
+    /// the peer's settings, what we advertised, both connection flow-control
+    /// windows, the highest peer stream id, and the abuse counters. Once a blob
+    /// is exported this connection must not be driven further (any frame it
+    /// processes would fork the state); hand the socket over or drop it.
+    pub(crate) fn export_state(&self) -> Result<Vec<u8>> {
+        if !self.is_quiescent() {
+            return Err(Error::Upgrade(
+                "h2 connection is not quiescent; retry later".into(),
+            ));
+        }
+        let u32_of = |v: usize| u32::try_from(v).map_err(|_| handover::bad("value out of range"));
+        let mut w = handover::Writer::new();
+        w.bytes(tag::HPACK_ENC, &self.hpack_enc.export_state())?;
+        w.bytes(tag::HPACK_DEC, &self.hpack_dec.export_state())?;
+        w.u32(
+            tag::PEER_INITIAL_WINDOW,
+            u32::try_from(self.peer_initial_window)
+                .map_err(|_| handover::bad("peer initial window"))?,
+        )?;
+        w.u32(tag::PEER_MAX_FRAME, u32_of(self.peer_max_frame)?)?;
+        w.u32(tag::ENC_TABLE_SIZE, u32_of(self.enc_table_size)?)?;
+        w.i64(tag::CONN_SEND_WINDOW, self.conn_send_window)?;
+        w.i64(tag::CONN_RECV_WINDOW, self.conn_recv_window)?;
+        w.u32(tag::LAST_PEER_STREAM, self.last_peer_stream)?;
+        w.u32(tag::LOCAL_INITIAL_WINDOW, self.local_initial_window)?;
+        w.u32(tag::LOCAL_MAX_FRAME, u32_of(self.local_max_frame)?)?;
+        w.u32(tag::LOCAL_MAX_CONCURRENT, self.local_max_concurrent)?;
+        w.u32(tag::LOCAL_MAX_HEADER_LIST, self.local_max_header_list)?;
+        w.u64(tag::PEER_RESETS, self.peer_resets)?;
+        w.u64(tag::COMPLETED, self.completed)?;
+        w.u64(tag::STREAMS_OPENED, self.streams_opened)?;
+        w.u64(tag::RESET_BEFORE_RESPONSE, self.reset_before_response)?;
+        w.finish()
+    }
+
+    /// Rebuild a connection from an [`export_state`](Self::export_state) blob.
+    /// `limits` and `server_name` are this process's configuration, as for
+    /// [`new`](Self::new). The result is quiescent and continues exactly where
+    /// the exporter stopped: feed it the socket's next bytes with
+    /// [`received`](Self::received).
+    ///
+    /// Any malformed, truncated, inconsistent or unknown-version blob is
+    /// rejected with [`Error::Upgrade`] (never a panic, and no allocation
+    /// beyond the blob's own size); the connection cannot be resumed then and
+    /// its socket should be closed.
+    pub(crate) fn import_state(
+        blob: &[u8],
+        limits: Limits,
+        server_name: Option<String>,
+    ) -> Result<H2Conn> {
+        let f = handover::Fields::parse(blob, tag::ALL)?;
+        let hpack = |e: compcol::Error| Error::Upgrade(format!("h2 handover state: hpack: {e}"));
+        let hpack_enc = HpackEncoder::import_state(f.bytes(tag::HPACK_ENC)?).map_err(hpack)?;
+        let hpack_dec =
+            HpackDecoder::import_state(f.bytes(tag::HPACK_DEC)?, decoded_list_cap(&limits))
+                .map_err(hpack)?;
+
+        let window = |t: u16, min: i64| -> Result<i64> {
+            let v = f.i64(t)?;
+            if (min..=MAX_WINDOW).contains(&v) {
+                Ok(v)
+            } else {
+                Err(handover::bad("flow-control window out of range"))
+            }
+        };
+        let peer_initial_window = i64::from(f.u32(tag::PEER_INITIAL_WINDOW)?);
+        if peer_initial_window > MAX_WINDOW {
+            return Err(handover::bad("peer initial window out of range"));
+        }
+        // RFC 9113 §6.5.2 range; a newer exporter may have allowed larger
+        // frames than this build sends, and sending smaller ones is always fine.
+        let frame_range = DEFAULT_MAX_FRAME as u32..=0x00ff_ffff;
+        let peer_max_frame = f.u32(tag::PEER_MAX_FRAME)?;
+        if !frame_range.contains(&peer_max_frame) {
+            return Err(handover::bad("peer max frame size out of range"));
+        }
+        let local_max_frame = f.u32(tag::LOCAL_MAX_FRAME)?;
+        if !frame_range.contains(&local_max_frame) {
+            return Err(handover::bad("local max frame size out of range"));
+        }
+        let local_initial_window = f.u32(tag::LOCAL_INITIAL_WINDOW)?;
+        if i64::from(local_initial_window) > MAX_WINDOW {
+            return Err(handover::bad("local initial window out of range"));
+        }
+        let local_max_concurrent = f.u32(tag::LOCAL_MAX_CONCURRENT)?;
+        if local_max_concurrent == 0 {
+            return Err(handover::bad("local max concurrent streams is zero"));
+        }
+        let last_peer_stream = f.u32(tag::LAST_PEER_STREAM)?;
+        if last_peer_stream > 0x7fff_ffff
+            || (last_peer_stream != 0 && last_peer_stream.is_multiple_of(2))
+        {
+            return Err(handover::bad("last peer stream id is invalid"));
+        }
+
+        let mut c = H2Conn::new(limits, server_name);
+        c.hpack_enc = hpack_enc;
+        c.hpack_dec = hpack_dec;
+        c.preface_seen = true;
+        c.our_settings_sent = true;
+        c.our_settings_acked = true;
+        c.peer_initial_window = peer_initial_window;
+        c.peer_max_frame = (peer_max_frame as usize).min(OUR_MAX_FRAME);
+        c.enc_table_size = f.u32(tag::ENC_TABLE_SIZE)? as usize;
+        c.conn_send_window = window(tag::CONN_SEND_WINDOW, 0)?;
+        // Not enforced, and a peer may overrun it; only bound it sanely.
+        c.conn_recv_window = window(tag::CONN_RECV_WINDOW, -MAX_WINDOW - 1)?;
+        c.last_peer_stream = last_peer_stream;
+        c.local_initial_window = local_initial_window;
+        c.local_max_frame = local_max_frame as usize;
+        c.local_max_concurrent = local_max_concurrent;
+        c.local_max_header_list = f.u32(tag::LOCAL_MAX_HEADER_LIST)?;
+        c.peer_resets = f.u64(tag::PEER_RESETS)?;
+        c.completed = f.u64(tag::COMPLETED)?;
+        c.streams_opened = f.u64(tag::STREAMS_OPENED)?;
+        c.reset_before_response = f.u64(tag::RESET_BEFORE_RESPONSE)?;
+        debug_assert!(c.is_quiescent());
+        Ok(c)
+    }
+}
+
+/// The decoded-size cap handed to the HPACK decoder. Kept well above our own
+/// `max_header_bytes` check in `finish_headers`: a modest overrun is still
+/// decoded in full (HPACK stays in sync) and reset per stream, while an
+/// expansion bomb is cut off mid-decode and, since the table may then be out of
+/// sync, fails the connection.
+fn decoded_list_cap(limits: &Limits) -> usize {
+    limits
+        .max_header_bytes
+        .saturating_mul(4)
+        .max(DEFAULT_MAX_HEADER_LIST_SIZE)
 }
 
 /// Build the HPACK field list for a response from the shared response-header
@@ -1561,5 +1819,437 @@ mod tests {
             frame_code(&c.take_out(), ftype::GOAWAY, 0),
             Some(errcode::ENHANCE_YOUR_CALM)
         );
+    }
+
+    // ─── live handover (export_state / import_state) ─────────────────────
+
+    /// Every frame in `out` as (header, payload).
+    fn frames(out: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+        let mut v = Vec::new();
+        let mut pos = 0;
+        while pos + 9 <= out.len() {
+            let h = FrameHeader::parse(&out[pos..pos + 9]);
+            v.push((h, out[pos + 9..pos + 9 + h.length].to_vec()));
+            pos += 9 + h.length;
+        }
+        v
+    }
+
+    /// Preface + client SETTINGS + ACK of the server's SETTINGS, output drained:
+    /// the connection is then idle and quiescent.
+    fn establish(c: &mut H2Conn, peer_settings: &[(u16, u32)]) {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(CLIENT_PREFACE);
+        frame::write_settings(&mut wire, peer_settings);
+        frame::write_settings_ack(&mut wire);
+        c.received(&wire);
+        let _ = c.take_out();
+    }
+
+    /// A GET carrying a custom header that the client encoder indexes.
+    fn custom_req(path: &'static [u8]) -> Vec<HeaderField> {
+        let mut f = req_fields(path);
+        f.push(HeaderField::new(b"x-client", b"client-token-abc"));
+        f
+    }
+
+    fn field<'a>(fields: &'a [HeaderField], name: &[u8]) -> Option<&'a [u8]> {
+        fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.value.as_slice())
+    }
+
+    #[test]
+    fn handover_round_trip_mid_session() {
+        let mut c = H2Conn::new(Limits::default(), Some("httpsd".into()));
+        // The client's HPACK contexts live across the handover untouched.
+        let mut enc = HpackEncoder::new();
+        let mut dec = HpackDecoder::with_limits(8192, usize::MAX);
+        // Peer settings that must still be honored after import.
+        establish(
+            &mut c,
+            &[
+                (settings::INITIAL_WINDOW_SIZE, 100_000),
+                (settings::MAX_FRAME_SIZE, 20_000),
+                (settings::HEADER_TABLE_SIZE, 8192),
+            ],
+        );
+        assert!(c.is_quiescent());
+
+        // Populate both dynamic tables: requests (client→server) and
+        // responses (server→client) repeating custom headers.
+        let mut sid_next = 1;
+        for _ in 0..3 {
+            c.received(&client_request(
+                &mut enc,
+                sid_next,
+                &custom_req(b"/a"),
+                None,
+            ));
+            let (sid, req) = c.poll_request().expect("request");
+            assert_eq!(req.headers().get("x-client"), Some("client-token-abc"));
+            c.respond(
+                sid,
+                Response::text("hi").header("x-resp", "server-token-xyz"),
+            );
+            let (h, d) = collect(&c.take_out(), sid);
+            let f = dec.decode(&h).expect("response headers");
+            assert_eq!(field(&f, b"x-resp"), Some(&b"server-token-xyz"[..]));
+            assert_eq!(d, b"hi");
+            sid_next += 2;
+        }
+        // Use up part of the connection send window.
+        c.received(&client_request(
+            &mut enc,
+            sid_next,
+            &req_fields(b"/b"),
+            None,
+        ));
+        let (sid, _) = c.poll_request().unwrap();
+        c.respond(sid, Response::new(StatusCode::OK).body(vec![7u8; 20_000]));
+        let (h, d) = collect(&c.take_out(), sid);
+        dec.decode(&h).unwrap();
+        assert_eq!(d.len(), 20_000);
+        sid_next += 2;
+        // One open-then-reset stream, so the abuse counters are non-zero.
+        let block = enc.encode(&req_fields(b"/r"));
+        let mut wire = Vec::new();
+        frame::write_frame(
+            &mut wire,
+            ftype::HEADERS,
+            flag::END_HEADERS,
+            sid_next,
+            &block,
+        );
+        frame::write_rst_stream(&mut wire, sid_next, errcode::NO_ERROR);
+        c.received(&wire);
+        assert!(c.take_out().is_empty());
+        sid_next += 2;
+
+        assert!(c.is_quiescent());
+        let window_left = c.conn_send_window;
+        assert_eq!(window_left, 65_535 - 3 * 2 - 20_000);
+        let counters = (
+            c.peer_resets,
+            c.completed,
+            c.streams_opened,
+            c.reset_before_response,
+        );
+        assert_eq!(counters, (1, 4, 5, 1));
+        let last = c.last_peer_stream;
+        let blob = c.export_state().expect("quiescent export");
+        drop(c);
+
+        let mut c =
+            H2Conn::import_state(&blob, Limits::default(), Some("httpsd".into())).expect("import");
+        assert!(c.is_quiescent());
+        assert_eq!(
+            c.export_state().unwrap(),
+            blob,
+            "re-export reproduces the blob: nothing was lost"
+        );
+        assert_eq!(
+            (
+                c.peer_resets,
+                c.completed,
+                c.streams_opened,
+                c.reset_before_response
+            ),
+            counters
+        );
+        assert_eq!(c.last_peer_stream, last);
+
+        // Late frames for streams closed before the handover are still
+        // ignored, not protocol errors.
+        let mut late = Vec::new();
+        frame::write_window_update(&mut late, 1, 10);
+        frame::write_rst_stream(&mut late, 3, errcode::NO_ERROR);
+        c.received(&late);
+        assert!(!c.wants_close());
+        assert!(c.take_out().is_empty());
+
+        // A request whose header block references pre-export dynamic entries.
+        let fields = custom_req(b"/a");
+        let wire = client_request(&mut enc, sid_next, &fields, None);
+        let fresh = client_request(&mut HpackEncoder::new(), sid_next, &fields, None);
+        assert!(wire.len() < fresh.len(), "block must use the dynamic table");
+        c.received(&wire);
+        let (sid, req) = c.poll_request().expect("request after import");
+        assert_eq!(sid, sid_next);
+        assert_eq!(req.headers().get("x-client"), Some("client-token-abc"));
+        assert_eq!(req.path(), "/a");
+
+        // A large response: only the connection window left at export may go.
+        c.respond(
+            sid,
+            Response::new(StatusCode::OK)
+                .header("x-resp", "server-token-xyz")
+                .body(vec![9u8; 100_000]),
+        );
+        let out = c.take_out();
+        let (h, d) = collect(&out, sid);
+        assert!(
+            HpackDecoder::with_limits(8192, usize::MAX)
+                .decode(&h)
+                .is_err(),
+            "the response block must reference the pre-export dynamic table"
+        );
+        let f = dec.decode(&h).expect("client's pre-export decoder state");
+        assert_eq!(field(&f, b":status"), Some(&b"200"[..]));
+        assert_eq!(field(&f, b"x-resp"), Some(&b"server-token-xyz"[..]));
+        assert_eq!(d.len() as i64, window_left);
+        // The peer's MAX_FRAME_SIZE (20000) is still honored.
+        let sizes: Vec<usize> = frames(&out)
+            .iter()
+            .filter(|(h, _)| h.ftype == ftype::DATA)
+            .map(|(h, _)| h.length)
+            .collect();
+        assert!(sizes.iter().all(|&n| n <= 20_000));
+        assert!(sizes.contains(&20_000));
+
+        // Opening the connection window lets the rest out, bounded by the
+        // stream window from the peer's INITIAL_WINDOW_SIZE (100000), which
+        // exactly fits the body.
+        let mut wu = Vec::new();
+        frame::write_window_update(&mut wu, 0, 1 << 20);
+        c.received(&wu);
+        let out = c.take_out();
+        let (_, rest) = collect(&out, sid);
+        assert_eq!(d.len() + rest.len(), 100_000);
+        assert!(has_end_stream(&out, ftype::DATA, sid));
+
+        // Stream ids at or below last_peer_stream stay closed for good.
+        c.received(&client_request(&mut enc, 3, &req_fields(b"/old"), None));
+        assert!(c.wants_close());
+        assert_eq!(
+            frame_code(&c.take_out(), ftype::GOAWAY, 0),
+            Some(errcode::PROTOCOL_ERROR)
+        );
+    }
+
+    #[test]
+    fn export_refused_unless_quiescent() {
+        let refused = |c: &H2Conn| !c.is_quiescent() && c.export_state().is_err();
+
+        // Before the preface.
+        let mut c = H2Conn::new(Limits::default(), None);
+        assert!(refused(&c));
+
+        // Our SETTINGS not yet acknowledged by the peer.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(CLIENT_PREFACE);
+        frame::write_settings(&mut wire, &[]);
+        c.received(&wire);
+        let _ = c.take_out();
+        assert!(refused(&c));
+        let mut ack = Vec::new();
+        frame::write_settings_ack(&mut ack);
+        c.received(&ack);
+        assert!(c.is_quiescent());
+
+        // Pending output (our ACK of a new peer SETTINGS).
+        let mut wire = Vec::new();
+        frame::write_settings(&mut wire, &[(settings::MAX_FRAME_SIZE, 20_000)]);
+        c.received(&wire);
+        assert!(refused(&c));
+        let _ = c.take_out();
+        assert!(c.is_quiescent());
+
+        // A partial frame in the input buffer.
+        let mut ping = Vec::new();
+        frame::write_frame(&mut ping, ftype::PING, 0, 0, b"12345678");
+        c.received(&ping[..5]);
+        assert!(refused(&c));
+        c.received(&ping[5..]);
+        assert!(refused(&c), "PING ACK not yet taken");
+        let _ = c.take_out();
+        assert!(c.is_quiescent());
+
+        // A delivered request: undrained, then awaiting its response.
+        let mut enc = HpackEncoder::new();
+        c.received(&client_request(&mut enc, 1, &req_fields(b"/"), None));
+        assert!(refused(&c));
+        let (sid, _) = c.poll_request().unwrap();
+        assert!(refused(&c));
+        c.respond(sid, Response::text("ok"));
+        assert!(refused(&c), "response not taken");
+        let _ = c.take_out();
+        assert!(c.is_quiescent());
+
+        // A request whose body is still arriving.
+        let block = enc.encode(&req_fields(b"/up"));
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, ftype::HEADERS, flag::END_HEADERS, 3, &block);
+        c.received(&wire);
+        assert!(refused(&c));
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, ftype::DATA, flag::END_STREAM, 3, b"x");
+        c.received(&wire);
+        let (sid, _) = c.poll_request().unwrap();
+        c.respond(sid, Response::text("ok"));
+        let _ = c.take_out();
+        assert!(c.is_quiescent());
+
+        // Mid-CONTINUATION.
+        let block = enc.encode(&req_fields(b"/c"));
+        let (a, b) = block.split_at(block.len() / 2);
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, ftype::HEADERS, flag::END_STREAM, 5, a);
+        c.received(&wire);
+        assert!(refused(&c));
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, ftype::CONTINUATION, flag::END_HEADERS, 5, b);
+        c.received(&wire);
+        let (sid, _) = c.poll_request().unwrap();
+        c.respond(sid, Response::text("ok"));
+        let _ = c.take_out();
+        assert!(c.is_quiescent());
+
+        // A response blocked on flow control is an open stream.
+        c.received(&client_request(&mut enc, 7, &req_fields(b"/big"), None));
+        let (sid, _) = c.poll_request().unwrap();
+        c.respond(sid, Response::new(StatusCode::OK).body(vec![0u8; 200_000]));
+        let _ = c.take_out();
+        assert!(refused(&c));
+        let mut rst = Vec::new();
+        frame::write_rst_stream(&mut rst, sid, errcode::NO_ERROR);
+        c.received(&rst);
+        assert!(c.is_quiescent());
+
+        // GOAWAY from the peer, and a connection error (GOAWAY sent).
+        let mut c2 = H2Conn::new(Limits::default(), None);
+        establish(&mut c2, &[]);
+        let mut wire = Vec::new();
+        frame::write_goaway(&mut wire, 0, errcode::NO_ERROR);
+        c2.received(&wire);
+        assert!(refused(&c2));
+        let mut wire = Vec::new();
+        frame::write_window_update(&mut wire, 0, 0); // zero increment
+        c.received(&wire);
+        let _ = c.take_out();
+        assert!(refused(&c));
+    }
+
+    /// Replace (or with `None`, drop) the value of tag `t` in a handover blob.
+    fn patch(blob: &[u8], t: u16, value: Option<&[u8]>) -> Vec<u8> {
+        let mut out = blob[..5].to_vec();
+        let mut rest = &blob[5..];
+        while !rest.is_empty() {
+            let tg = u16::from_le_bytes([rest[0], rest[1]]);
+            let len = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+            let mut v = &rest[6..6 + len];
+            rest = &rest[6 + len..];
+            if tg == t {
+                match value {
+                    Some(nv) => v = nv,
+                    None => continue,
+                }
+            }
+            out.extend_from_slice(&tg.to_le_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    fn get_field(blob: &[u8], t: u16) -> Vec<u8> {
+        handover::Fields::parse(blob, tag::ALL)
+            .unwrap()
+            .bytes(t)
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn import_rejects_bad_blobs() {
+        let mut c = H2Conn::new(Limits::default(), None);
+        let mut enc = HpackEncoder::new();
+        establish(&mut c, &[]);
+        c.received(&client_request(&mut enc, 1, &custom_req(b"/"), None));
+        let (sid, _) = c.poll_request().unwrap();
+        c.respond(sid, Response::text("ok").header("x-resp", "v"));
+        let _ = c.take_out();
+        let blob = c.export_state().unwrap();
+        let import = |b: &[u8]| H2Conn::import_state(b, Limits::default(), None);
+        assert!(import(&blob).is_ok());
+
+        // Every truncation fails (a cut at a record boundary loses a
+        // required field).
+        for n in 0..blob.len() {
+            assert!(import(&blob[..n]).is_err(), "prefix {n}");
+        }
+        // Unknown format version.
+        let mut v = blob.clone();
+        v[4] = 2;
+        let Err(Error::Upgrade(msg)) = import(&v) else {
+            panic!("version 2 accepted");
+        };
+        assert!(msg.contains("version"), "{msg}");
+        // Arbitrary corruption never panics (some flips, e.g. in a counter,
+        // still decode to a valid state).
+        for i in 0..blob.len() {
+            for x in [0x01u8, 0x80, 0xff] {
+                let mut b = blob.clone();
+                b[i] ^= x;
+                let _ = import(&b);
+            }
+        }
+        // Trailing garbage that is not a whole record.
+        let mut t = blob.clone();
+        t.push(0);
+        assert!(import(&t).is_err());
+        // A record length far past the end.
+        let mut t = blob.clone();
+        t.extend_from_slice(&0x0077u16.to_le_bytes());
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(import(&t).is_err());
+        // Unknown fields: skipped unless critical.
+        let mut t = blob.clone();
+        t.extend_from_slice(&0x0077u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.push(1);
+        assert!(import(&t).is_ok());
+        let mut t = blob.clone();
+        t.extend_from_slice(&(handover::CRITICAL | 0x77).to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.push(1);
+        assert!(import(&t).is_err());
+        // Duplicate and missing fields.
+        let mut t = blob.clone();
+        t.extend_from_slice(&tag::LAST_PEER_STREAM.to_le_bytes());
+        t.extend_from_slice(&4u32.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        assert!(import(&t).is_err());
+        for &t in tag::ALL {
+            assert!(import(&patch(&blob, t, None)).is_err(), "missing {t}");
+        }
+        // Out-of-range or inconsistent values.
+        let bad: &[(u16, Vec<u8>)] = &[
+            (tag::LAST_PEER_STREAM, 2u32.to_le_bytes().to_vec()),
+            (tag::LAST_PEER_STREAM, 0x8000_0001u32.to_le_bytes().to_vec()),
+            (
+                tag::CONN_SEND_WINDOW,
+                (MAX_WINDOW + 1).to_le_bytes().to_vec(),
+            ),
+            (tag::CONN_SEND_WINDOW, (-1i64).to_le_bytes().to_vec()),
+            (
+                tag::PEER_INITIAL_WINDOW,
+                0x8000_0000u32.to_le_bytes().to_vec(),
+            ),
+            (tag::PEER_MAX_FRAME, 100u32.to_le_bytes().to_vec()),
+            (tag::LOCAL_MAX_FRAME, 0x0100_0000u32.to_le_bytes().to_vec()),
+            (tag::LOCAL_MAX_CONCURRENT, 0u32.to_le_bytes().to_vec()),
+            (tag::PEER_RESETS, 1u32.to_le_bytes().to_vec()), // wrong width
+            (tag::HPACK_ENC, get_field(&blob, tag::HPACK_DEC)), // wrong kind
+            (tag::HPACK_DEC, get_field(&blob, tag::HPACK_ENC)),
+            (tag::HPACK_DEC, b"HPAK".to_vec()),
+        ];
+        for (t, v) in bad {
+            assert!(import(&patch(&blob, *t, Some(v))).is_err(), "tag {t}");
+        }
+        // The patch helper itself round-trips a valid value.
+        let same = get_field(&blob, tag::LAST_PEER_STREAM);
+        assert!(import(&patch(&blob, tag::LAST_PEER_STREAM, Some(&same))).is_ok());
     }
 }
