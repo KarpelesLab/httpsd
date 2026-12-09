@@ -682,6 +682,12 @@ impl H2Conn {
 
     fn on_data(&mut self, header: &FrameHeader, payload: &[u8]) {
         let sid = header.stream_id;
+        // DATA on stream 0, or on a stream the peer never opened (idle; we
+        // initiate none), is a connection error (RFC 9113 §6.1, §5.1).
+        if sid == 0 || sid.is_multiple_of(2) || sid > self.last_peer_stream {
+            self.conn_error(errcode::PROTOCOL_ERROR);
+            return;
+        }
         let Some(content) = frame::strip_padding(payload, header.has(flag::PADDED)) else {
             self.conn_error(errcode::PROTOCOL_ERROR);
             return;
@@ -723,9 +729,18 @@ impl H2Conn {
                 }
                 s.body.len() > self.limits.max_body_bytes
             }
-            // Unknown/closed stream: do NOT reflect WINDOW_UPDATEs back, or DATA
-            // on a nonexistent stream would elicit free window credit.
-            None => return,
+            // A stream we no longer hold (answered, reset or refused — the
+            // peer may not have seen that yet): discard the data, but return
+            // its octets to the connection window, or such frames would drain
+            // it for good and stall every other stream (RFC 9113 §6.9). No
+            // stream-level WINDOW_UPDATE: the stream is closed, and crediting
+            // only what the peer already spent gives it nothing for free.
+            None => {
+                if counted > 0 {
+                    self.credit_conn(counted);
+                }
+                return;
+            }
         };
 
         if over_limit {
@@ -1685,6 +1700,82 @@ mod tests {
             frame_code(&c.take_out(), ftype::RST_STREAM, 1),
             Some(STREAM_CLOSED)
         );
+    }
+
+    /// Sum of the WINDOW_UPDATE increments in `out` for `sid`.
+    fn window_credit(out: &[u8], sid: u32) -> u64 {
+        let mut pos = 0;
+        let mut total = 0;
+        while pos + 9 <= out.len() {
+            let h = FrameHeader::parse(&out[pos..pos + 9]);
+            if h.ftype == ftype::WINDOW_UPDATE && h.stream_id == sid {
+                let p = &out[pos + 9..pos + 13];
+                total += u64::from(u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff);
+            }
+            pos += 9 + h.length;
+        }
+        total
+    }
+
+    /// DATA for a stream we no longer hold (here: reset by the peer while its
+    /// upload was in flight) is dropped, but its octets go back to the
+    /// connection window — never to the stream. Without that, such frames
+    /// drain the connection window for good and stall every stream.
+    #[test]
+    fn data_on_a_closed_stream_credits_the_connection_window() {
+        let mut c = H2Conn::new(Limits::default(), None);
+        establish(&mut c, &[]);
+        let mut enc = HpackEncoder::new();
+        let block = enc.encode(&req_fields(b"/up"));
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, ftype::HEADERS, flag::END_HEADERS, 1, &block);
+        frame::write_rst_stream(&mut wire, 1, errcode::NO_ERROR);
+        c.received(&wire);
+        assert!(c.take_out().is_empty());
+        let before = c.conn_recv_window;
+        assert_eq!(before, i64::from(OUR_WINDOW));
+
+        // More than a whole connection window of late DATA, padded too
+        // (padding counts against flow control).
+        let chunk = vec![0u8; 16_000];
+        let mut padded = vec![10u8];
+        padded.extend_from_slice(&[1u8; 100]);
+        padded.extend_from_slice(&[0u8; 10]);
+        let rounds = (OUR_WINDOW as usize / chunk.len()) + 4;
+        let mut sent = 0u64;
+        for _ in 0..rounds {
+            let mut wire = Vec::new();
+            frame::write_frame(&mut wire, ftype::DATA, 0, 1, &chunk);
+            frame::write_frame(&mut wire, ftype::DATA, flag::PADDED, 1, &padded);
+            sent += (chunk.len() + padded.len()) as u64;
+            c.received(&wire);
+            let out = c.take_out();
+            assert_eq!(window_credit(&out, 1), 0, "no stream credit");
+            assert_eq!(window_credit(&out, 0), (chunk.len() + padded.len()) as u64);
+        }
+        assert!(sent > u64::from(OUR_WINDOW));
+        assert!(!c.wants_close());
+        assert_eq!(c.conn_recv_window, before, "window fully restored");
+        assert!(c.is_quiescent());
+        // The exported accounting matches the wire.
+        let blob = c.export_state().unwrap();
+        let imported = H2Conn::import_state(&blob, Limits::default(), None).unwrap();
+        assert_eq!(imported.conn_recv_window, before);
+
+        // DATA on an idle stream (never opened) or stream 0 is a connection
+        // error, not something to credit.
+        for sid in [0, 2, 99] {
+            let mut c = H2Conn::new(Limits::default(), None);
+            establish(&mut c, &[]);
+            let mut wire = Vec::new();
+            frame::write_frame(&mut wire, ftype::DATA, 0, sid, b"x");
+            c.received(&wire);
+            assert!(c.wants_close(), "sid {sid}");
+            assert_eq!(
+                frame_code(&c.take_out(), ftype::GOAWAY, 0),
+                Some(errcode::PROTOCOL_ERROR)
+            );
+        }
     }
 
     /// Finding 5: an INITIAL_WINDOW_SIZE delta that pushes an existing stream's
