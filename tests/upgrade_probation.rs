@@ -143,7 +143,17 @@ impl KeepAlive {
 /// A TCP server answering `<generation>:<pid>`; `/health` is `200` unless
 /// `sick`; `/quit` exits the process.
 fn serve(generation: &'static str, port: u16, upgrade: Upgrade, sick: bool) -> httpsd::Result<()> {
-    Server::bind(("127.0.0.1", port))?
+    server(generation, port, upgrade, sick)?.run()
+}
+
+/// The server [`serve`] runs.
+fn server(
+    generation: &'static str,
+    port: u16,
+    upgrade: Upgrade,
+    sick: bool,
+) -> httpsd::Result<Server> {
+    Ok(Server::bind(("127.0.0.1", port))?
         .workers(4)
         .handler(move |req: &Request| match req.path() {
             "/health" if sick => Response::status(httpsd::StatusCode::SERVICE_UNAVAILABLE),
@@ -157,8 +167,7 @@ fn serve(generation: &'static str, port: u16, upgrade: Upgrade, sick: bool) -> h
             }
             _ => Response::text(format!("{generation}:{}", std::process::id())),
         })
-        .upgrade(upgrade)
-        .run()
+        .upgrade(upgrade))
 }
 
 /// Not a test of its own: the body of the new server process.
@@ -199,10 +208,18 @@ fn role_entry() {
 
 /// Start the old server in this process on a free port and wait for it.
 fn start_old(upgrade: &Upgrade) -> (SocketAddr, std::thread::JoinHandle<httpsd::Result<()>>) {
+    start_old_on(upgrade, Server::run)
+}
+
+/// [`start_old`] on the runtime `run` drives.
+fn start_old_on(
+    upgrade: &Upgrade,
+    run: fn(Server) -> httpsd::Result<()>,
+) -> (SocketAddr, std::thread::JoinHandle<httpsd::Result<()>>) {
     loop {
         let port = free_port();
         let u = upgrade.clone();
-        let handle = std::thread::spawn(move || serve("gen1", port, u, false));
+        let handle = std::thread::spawn(move || run(server("gen1", port, u, false)?));
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -321,12 +338,19 @@ fn crash_during_probation_rolls_back() {
         .map(|(t, _)| *t)
         .collect();
     assert!(!served_new.is_empty(), "the new process took no connection");
+    // This process accepted none while the new one was on probation.
+    let (first_new, last_new) = (served_new[0], *served_new.last().unwrap());
+    assert!(
+        !seen
+            .iter()
+            .any(|(t, o)| (first_new..=last_new).contains(t) && o.as_deref() == Ok(me.as_str())),
+        "the old process accepted during the probation"
+    );
     let failures: Vec<&(Instant, Result<String, String>)> =
         seen.iter().filter(|(_, o)| o.is_err()).collect();
     // A sequential client has one connection in flight: at most the one the
     // dying process had accepted fails (two if it crashed mid-accept).
     assert!(failures.len() <= 2, "too many failures: {failures:?}");
-    let last_new = *served_new.last().unwrap();
     let first_old_again = seen
         .iter()
         .find(|(t, o)| *t > last_new && o.as_deref() == Ok(me.as_str()))
@@ -345,6 +369,87 @@ fn crash_during_probation_rolls_back() {
 
     upgrade_for_good(&upgrade, addr, &mut keep);
     old.join().unwrap().unwrap();
+}
+
+/// The same crash, with the old server on an event-loop runtime (`run`):
+/// it pauses accepting, then resumes, without disturbing its connections.
+#[cfg(any(feature = "rt-mio", feature = "rt-tokio"))]
+fn crash_rolls_back_on(run: fn(Server) -> httpsd::Result<()>) {
+    let upgrade = Upgrade::new();
+    upgrade.set_probation(Duration::from_secs(10));
+    let (addr, old) = start_old_on(&upgrade, run);
+    let me = format!("gen1:{}", std::process::id());
+    let mut keep = KeepAlive::connect(addr);
+    assert_eq!(keep.request("/").unwrap(), me);
+
+    let served_new = Arc::new(AtomicBool::new(false));
+    let prober = std::thread::spawn({
+        let served_new = Arc::clone(&served_new);
+        move || {
+            // New connections go to the new process during its probation...
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if get(addr, "/").is_ok_and(|b| b.starts_with("gen2:")) {
+                    // All of them: this process accepts none meanwhile.
+                    for _ in 0..20 {
+                        let body = get(addr, "/").unwrap();
+                        assert!(body.starts_with("gen2:"), "{body}");
+                    }
+                    served_new.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // ... while the kept one stays with this process.
+            assert_eq!(
+                keep.request("/").unwrap(),
+                format!("gen1:{}", std::process::id())
+            );
+            keep
+        }
+    });
+    let err = upgrade
+        .spawn_with(|env| {
+            new_process("tcp", addr.port(), &[(CRASH_MS, "800".into())])
+                .envs(env)
+                .spawn()
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("probation"), "{err}");
+    let resumed = Instant::now();
+    loop {
+        if get(addr, "/").is_ok_and(|b| b == me) {
+            break;
+        }
+        assert!(resumed.elapsed() < Duration::from_secs(1), "never resumed");
+    }
+    let mut keep = prober.join().unwrap();
+    assert!(
+        served_new.load(Ordering::SeqCst),
+        "the new process served nothing"
+    );
+    assert_eq!(keep.request("/").unwrap(), me);
+    assert!(!old.is_finished());
+    upgrade_for_good(&upgrade, addr, &mut keep);
+    old.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "rt-mio")]
+#[test]
+fn crash_during_probation_rolls_back_mio() {
+    crash_rolls_back_on(Server::run_mio);
+}
+
+#[cfg(feature = "rt-tokio")]
+#[test]
+fn crash_during_probation_rolls_back_tokio() {
+    crash_rolls_back_on(|s| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(s.run_tokio())
+    });
 }
 
 /// The health check (which reaches the new process through the shared

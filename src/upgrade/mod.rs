@@ -1878,6 +1878,27 @@ mod tests {
         assert_eq!(u.lock().phase, Phase::Serving);
     }
 
+    /// The probation's watcher reports the new process giving up (with its
+    /// reason) and the channel closing.
+    #[test]
+    fn channel_watcher_reports_abort_and_close() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inject = quic::begin_probation(&mut State::default(), false);
+        let watcher =
+            std::thread::spawn(move || watch_channel(ours, FrameReader::default(), inject, tx));
+        // Unknown kinds are skipped; ABORT is reported.
+        send_frame(&theirs, 200, &[], b"future").unwrap();
+        send_frame(&theirs, kind::ABORT, &[], b"no database").unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, "the new process gave up: no database");
+        drop(theirs);
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.contains("closed the handover channel"), "{got}");
+        watcher.join().unwrap();
+        assert_eq!(abort_reason(b""), "no reason given");
+    }
+
     use super::*;
     use std::io::Write;
     use std::os::fd::IntoRawFd;
