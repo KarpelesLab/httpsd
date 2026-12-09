@@ -108,6 +108,12 @@ fn role_entry() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
+    // A test that fails before telling its servers to quit must not leave
+    // them running (holding the harness's output pipe open, too).
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(120));
+        std::process::exit(4);
+    });
     let port: u16 = std::env::var(PORT).unwrap().parse().unwrap();
     let upgrade = Upgrade::from_env().unwrap();
     let generation = match role.as_str() {

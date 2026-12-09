@@ -580,7 +580,8 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 /// services connections whose stream signalled new data.
 const STREAM_POLL: Duration = Duration::from_millis(10);
 /// Poll interval once a handover is in progress (a command arrived), as a
-/// backstop for a lost wake-up datagram.
+/// backstop for a lost wake-up datagram. Before that, a loop with a control
+/// channel polls at [`IDLE_POLL`] at least.
 const CONTROL_POLL: Duration = Duration::from_millis(20);
 /// Hard cap on concurrently-tracked QUIC connections. UDP source addresses are
 /// trivially spoofable, so an unbounded table is a memory-exhaustion
@@ -1467,7 +1468,14 @@ pub(crate) fn run_with(
             c.reading.store(lp.reading, Ordering::Release);
         }
 
-        let wait = lp.wait();
+        let mut wait = lp.wait();
+        if control.is_some() {
+            // A command's wake-up datagram can be lost: during a spawn
+            // handover the new process reads the same socket and may take it
+            // (and a connection's next timer can be tens of seconds away).
+            // Check the channel at least this often anyway.
+            wait = wait.min(IDLE_POLL);
+        }
         if lp.reading {
             lp.socket.set_read_timeout(Some(wait)).ok();
             match lp.socket.recv_from(&mut buf) {
