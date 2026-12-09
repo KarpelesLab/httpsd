@@ -341,9 +341,10 @@ impl Server {
     /// [`upgrade`](crate::upgrade) module). The server takes over the matching
     /// socket inherited from the process this one replaced instead of binding a
     /// new one, and hands its sockets over when `upgrade` starts a new process —
-    /// at which point it stops accepting, moves its open HTTP/1 connections to
-    /// the new process as they become idle (every TCP runtime; HTTP/2 ones
-    /// are finished), and `run*` returns.
+    /// at which point it stops accepting, moves its open connections to the
+    /// new process as they become idle (in spawn mode, once the new process
+    /// passed its probation; should it fail, the server accepts again
+    /// instead), and `run*` returns.
     #[cfg(all(unix, feature = "upgrade"))]
     pub fn upgrade(mut self, upgrade: crate::upgrade::Upgrade) -> Server {
         self.upgrade = Some(upgrade);

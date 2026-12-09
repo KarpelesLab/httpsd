@@ -251,7 +251,23 @@ When a new binary is installed, start it in one of two ways:
   binary fails to start, this process keeps serving.
 - `upgrade.exec_with(|env| Command::new(bin).envs(env).exec())` replaces the process
   **in place**, keeping its PID. Open connections are collected and inherited by the new
-  image; meanwhile new connections wait in the kernel backlog.
+  image; meanwhile new connections wait in the kernel backlog. There is no rollback: once
+  `exec` succeeded the old image is gone, so a new binary that crashes afterwards leaves
+  the service down until something restarts it. Use `spawn_with` when rollback matters.
+
+With `spawn_with`, the new process is first **on probation** (`upgrade.set_probation(…)`,
+default 10 s; zero hands over at once): this process stops accepting — new connections
+(and new HTTP/3 connections) go to the new process — but keeps serving its own open
+connections, and keeps its sockets. If the new process fails meanwhile — it exits or
+crashes, closes the handover channel, gives up (`upgrade.abort(reason)` in the new
+process), or the optional `upgrade.set_health_check(|| …)` fails (polled every
+`set_health_check_interval(…)`, default 1 s, and once more at the end; connections to
+the public address reach the new process during the probation, so such a check tests
+the new binary) — the new process is stopped (`SIGTERM`, then `SIGKILL`), this process
+resumes accepting at once and `spawn_with` returns an error: the upgrade is rolled back.
+Only the connections the new process had accepted are lost. Past the probation the
+handover proceeds and `spawn_with` returns `Ok(())`; it blocks until then, so call it
+from a thread that may wait (an updater hook does).
 
 Open connections are not dropped or drained: on every runtime (`run()`, `run_mio()`,
 `run_tokio()`), each HTTP/1 and HTTP/2 connection — plain or TLS, including ACME
@@ -282,9 +298,9 @@ clients reconnect at once, to the new binary) and the old `run_h3()` returns. Ne
 requests are not refused meanwhile — a client retries a rejected request on the same
 connection right away, which keeps it just as busy. With `exec_with`, the old
 process refuses new HTTP/3 requests (clients retry them), moves its connections into
-the new image as they become idle, and closes the rest at the migration timeout. Upgrading *from* httpsd
-0.2.1 or older moves no HTTP/3 connection (those versions neither export them nor
-tag their connection IDs): they are dropped and the clients reconnect.
+the new image as they become idle, and closes the rest at the migration timeout.
+Releases up to 0.2.1 have no seamless upgrades at all: switching from one is a plain
+restart, nothing is handed over.
 
 This pairs with an auto-updater such as [rsupd](https://crates.io/crates/rsupd). Its
 `UpdaterBuilder::on_restart` hook hands you the freshly installed binary:
@@ -301,8 +317,10 @@ rsupd::Updater::builder(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
     .spawn_auto_update(false);
 ```
 
-Under systemd, prefer `exec_with`: with `spawn_with` the new process outlives the old
-main PID, which systemd's default `KillMode=control-group` would kill on exit.
+Under systemd, `exec_with` is the simple choice: with `spawn_with` the new process
+outlives the old main PID, which systemd's default `KillMode=control-group` would kill
+on exit; keeping `spawn_with` (and its rollback) there takes a unit set up for the main
+PID to change.
 
 ## Configuration file
 
