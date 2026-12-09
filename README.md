@@ -264,6 +264,20 @@ finished by the old process (`spawn_with`) or closed (`exec_with`). The tokio an
 runtimes don't move connections yet: they drain theirs as before. An older new binary
 that doesn't take connections simply gets none (spawn) or closes them (exec).
 
+HTTP/3 connections (`run_h3()`) move too, QUIC connection and all: the client keeps
+its connection and its next request is answered by the new binary. Both processes
+share the UDP socket, and every connection ID starts with the issuing process's
+*generation*, so a datagram says which process owns it. With `spawn_with`, the new
+process reads the socket and passes the old one's datagrams back to it over the
+handover channel; the old process keeps serving its connections that way (a
+response in flight completes) and moves each one as soon as it is idle. It stops
+once it has none left, or at the migration timeout (connections still busy then are
+lost; the client reconnects). With `exec_with`, the old process refuses new HTTP/3
+requests (clients retry them), moves its connections into the new image as they
+become idle, and closes the rest at the migration timeout. Upgrading *from* httpsd
+0.2.1 or older moves no HTTP/3 connection (those versions neither export them nor
+tag their connection IDs): they are dropped and the clients reconnect.
+
 This pairs with an auto-updater such as [rsupd](https://crates.io/crates/rsupd). Its
 `UpdaterBuilder::on_restart` hook hands you the freshly installed binary:
 

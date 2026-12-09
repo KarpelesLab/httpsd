@@ -18,6 +18,15 @@
 //! the [migration timeout](Upgrade::set_migration_timeout)) is finished by the
 //! old process (spawn mode) or closed (exec mode).
 //!
+//! HTTP/3 connections ([`Server::run_h3`](crate::Server::run_h3)) move as well,
+//! each as soon as it is idle. The processes share the UDP socket; in spawn
+//! mode the new process forwards the datagrams of the old one's connections
+//! back to it until they have moved, so a response in flight completes. An
+//! old HTTP/3 server stops once it has no connection left or at the
+//! migration timeout (connections still busy then are lost: their clients
+//! reconnect). In exec mode it refuses new requests meanwhile (clients retry
+//! them).
+//!
 //! Two ways to start the new process:
 //!
 //! * [`spawn_with`](Upgrade::spawn_with) — **alongside**. The new process gets a
