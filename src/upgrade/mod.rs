@@ -7,15 +7,16 @@
 //! sockets, so no connection attempt is ever refused, and the old process stops
 //! accepting only once the new one is up.
 //!
-//! Open HTTP/1 connections (plain and TLS) move too: the thread-pool runtime
-//! ([`Server::run`](crate::Server::run)) hands each one over at its next quiescent
-//! point — between two requests, with nothing left to send — together with its
-//! TLS session and any input already read, and the new process carries on
-//! serving it. The client notices nothing: its next request on the same
-//! keep-alive connection is answered by the new binary. A connection that is
-//! busy (a long response still streaming) is handed over once that response
-//! is done; one that cannot be handed over (HTTP/2 for now, or still busy at
-//! the [migration timeout](Upgrade::set_migration_timeout)) is finished by the
+//! Open HTTP/1 and HTTP/2 connections (plain and TLS) move too: every TCP
+//! runtime ([`Server::run`](crate::Server::run), `run_mio`, `run_tokio`) hands
+//! each one over at its next quiescent point — no request in progress, nothing
+//! left to send — together with its TLS session and any input already read,
+//! and the new process carries on serving it. The client notices nothing: its
+//! next request on the same connection is answered by the new binary. A
+//! connection that is busy (a long response still streaming) is handed over
+//! once that response is done; one that cannot be handed over (still busy at
+//! the [migration timeout](Upgrade::set_migration_timeout), or HTTP/2 when the
+//! new process does not announce it can import HTTP/2) is finished by the
 //! old process (spawn mode) or closed (exec mode).
 //!
 //! HTTP/3 connections ([`Server::run_h3`](crate::Server::run_h3)) move as well,
@@ -217,10 +218,14 @@ struct Conn {
 
 /// An in-progress connection handover (old process).
 struct Migrate {
-    // Only the thread-pool runtime moves connections.
+    // Only runtimes that move connections read it.
     #[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
     deadline: Instant,
     target: Target,
+    /// Spawn mode: the feature flags of the new process's `HELLO` (in its
+    /// READY), telling which connections it can import.
+    #[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
+    peer_features: u32,
 }
 
 enum Target {
@@ -374,8 +379,9 @@ impl Upgrade {
     /// must start it with them, inheriting this process's descriptors (the
     /// default for [`std::process::Command`]). Once the new process reports
     /// ready, every server attached to this handle stops accepting, hands its
-    /// open connections over as they become idle (thread-pool runtime),
-    /// finishes the others, and its `run*` call returns `Ok(())`; this method
+    /// open connections over as they become idle (every runtime, HTTP/3
+    /// included), finishes the others, and its `run*` call returns `Ok(())`
+    /// once they are all gone; this method
     /// returns as soon as the new process took over (it does not wait for
     /// the connections).
     ///
@@ -461,6 +467,7 @@ impl Upgrade {
                     st.migrate = Some(Migrate {
                         deadline,
                         target: Target::Spawn(Arc::clone(&channel)),
+                        peer_features: peer.features,
                     });
                     self.inner.migrating.store(true, Ordering::SeqCst);
                     Some((channel, deadline))
@@ -547,10 +554,10 @@ impl Upgrade {
     ///
     /// Every server attached to this handle stops accepting (its sockets stay
     /// open: new connections queue in the kernel backlog). Open connections
-    /// are collected for the new image as they become idle (thread-pool
-    /// runtime); those still busy at the [migration
-    /// timeout](Self::set_migration_timeout) are closed, and other runtimes
-    /// finish theirs. Then the handover state is written to an anonymous file
+    /// are collected for the new image as they become idle (every runtime,
+    /// HTTP/3 included); those still busy at the [migration
+    /// timeout](Self::set_migration_timeout) are closed. Then the handover
+    /// state is written to an anonymous file
     /// and `exec` is called: it receives the environment variables the new
     /// process needs and must `exec` the new binary with them (e.g.
     /// `std::os::unix::process::CommandExt::exec`), returning only on failure.
@@ -577,6 +584,8 @@ impl Upgrade {
                     st.migrate = Some(Migrate {
                         deadline,
                         target: Target::Exec,
+                        // The new image is unknown until it runs.
+                        peer_features: wire::features(),
                     });
                     self.inner.migrating.store(true, Ordering::SeqCst);
                     for (id, s) in &st.runs {
@@ -959,6 +968,10 @@ impl RunGuard {
     /// Bind (or take over) the TCP listener for `role` on `addrs`. With
     /// `takes_conns`, the runtime also takes the connections handed over for
     /// it (and hands its own over): it gets a [`ConnPort`] for that.
+    #[cfg_attr(
+        not(any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio")),
+        allow(dead_code)
+    )]
     pub(crate) fn tcp_listener(
         &self,
         role: Role,
@@ -1053,9 +1066,10 @@ impl Drop for RunGuard {
     }
 }
 
-/// A server listener's link to the connection handover: lets its runtime
-/// hand connections over (old process) and receive them (new process). Only
-/// the thread-pool runtime uses one.
+/// A TCP listener's link to the connection handover: lets its runtime hand
+/// connections over (old process) and receive them (new process). Used by
+/// the thread-pool, mio and tokio runtimes (HTTP/3 loops go through
+/// `RunGuard::quic_loop` instead).
 #[cfg_attr(not(feature = "rt-threadpool"), allow(dead_code))]
 pub(crate) struct ConnPort {
     upgrade: Upgrade,
@@ -1088,12 +1102,19 @@ impl ConnPort {
     /// (`Session::export_state`), over to the new process. On `true` the new
     /// process owns the connection: drop `stream` (closing only this
     /// process's descriptor) without writing to it again. On `false` nothing
-    /// was handed over; keep serving it.
+    /// was handed over; keep serving it (an HTTP/2 connection the new process
+    /// cannot import stays here for good).
     pub(crate) fn hand_off(&self, stream: &TcpStream, state: &[u8]) -> bool {
         let channel = {
             let mut st = self.upgrade.lock();
             match &st.migrate {
                 Some(m) if Instant::now() < m.deadline => match &m.target {
+                    // An older (rolled-back) binary would close it.
+                    Target::Spawn(_)
+                        if is_h2_state(state) && m.peer_features & wire::FEATURE_H2 == 0 =>
+                    {
+                        return false;
+                    }
                     Target::Spawn(channel) => Arc::clone(channel),
                     Target::Exec => {
                         let Ok(fd) = sys::dup(stream.as_fd()) else {
@@ -1162,6 +1183,12 @@ impl ConnPort {
             .retain(|p| !(p.run == self.run && p.role == self.role));
         prune_pending(&mut st);
     }
+}
+
+/// Whether an exported session state (`Session::export_state`: format u8 ‖
+/// engine u8 ‖ …) is an HTTP/2 connection (engine 2).
+fn is_h2_state(state: &[u8]) -> bool {
+    state.get(1) == Some(&2)
 }
 
 /// Close received connections that no server will take: neither a server
@@ -1287,6 +1314,8 @@ fn wait_exit(child: &mut Child, grace: Duration) -> Option<std::process::ExitSta
 struct NewProcess {
     /// It takes connections (`CONN` frames).
     takes_conns: bool,
+    /// Its `HELLO` feature flags.
+    features: u32,
     /// It forwards our HTTP/3 datagrams and takes HTTP/3 connections.
     takes_quic: bool,
     /// What was read past READY (forwarded datagrams may follow at once).
@@ -1335,6 +1364,7 @@ fn hand_over_and_wait(
                             takes_conns: hello
                                 .as_ref()
                                 .is_some_and(|h| h.proto >= wire::PROTO_CONNS),
+                            features: hello.as_ref().map_or(0, |h| h.features),
                             takes_quic: hello.is_some_and(|h| h.features & wire::FEATURE_QUIC != 0),
                             rest: reader,
                         });
@@ -1528,6 +1558,7 @@ mod tests {
             st.migrate = Some(Migrate {
                 deadline: Instant::now() + Duration::from_secs(60),
                 target: Target::Exec,
+                peer_features: 0,
             });
             upgrade.inner.migrating.store(true, Ordering::SeqCst);
         }
@@ -1538,5 +1569,31 @@ mod tests {
         upgrade.lock().migrate.as_mut().unwrap().deadline = Instant::now();
         assert_eq!(port.status(), Migration::Close);
         assert!(!port.hand_off(&server, b"s"));
+    }
+
+    /// Spawn mode: an HTTP/2 connection only goes to a new process that
+    /// announced it imports HTTP/2; HTTP/1 ones go regardless.
+    #[test]
+    fn spawn_hand_off_checks_the_new_process_takes_http2() {
+        let upgrade = Upgrade::new();
+        let run = upgrade.begin_run(&Shutdown::new());
+        let (_l, port) = run
+            .tcp_listener(Role::Tcp, &["127.0.0.1:0".parse().unwrap()], true)
+            .unwrap();
+        let port = port.unwrap();
+        let (_client, server) = tcp_pair();
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        upgrade.lock().migrate = Some(Migrate {
+            deadline: Instant::now() + Duration::from_secs(60),
+            target: Target::Spawn(Arc::new(Mutex::new(Some(ours)))),
+            peer_features: 0, // e.g. a rollback to an older binary
+        });
+        upgrade.inner.migrating.store(true, Ordering::SeqCst);
+        let h1 = b"\x01\x01\x00state";
+        let h2 = b"\x01\x02\x01state";
+        assert!(!port.hand_off(&server, h2), "kept: it could not import it");
+        assert!(port.hand_off(&server, h1));
+        upgrade.lock().migrate.as_mut().unwrap().peer_features = wire::FEATURE_H2;
+        assert!(port.hand_off(&server, h2));
     }
 }

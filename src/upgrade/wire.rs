@@ -41,6 +41,10 @@ pub(crate) const PROTO_CONNS: u16 = 0x0101;
 /// imports its connections; as the old one, it sends its generation. Only
 /// set by builds with HTTP/3.
 pub(crate) const FEATURE_QUIC: u32 = 1;
+/// `HELLO` feature flag: the sender imports HTTP/2 connections (`CONN`
+/// frames whose session state has engine 2). Builds announcing 0x0101 may
+/// or may not: without this flag, HTTP/2 connections are not sent.
+pub(crate) const FEATURE_H2: u32 = 2;
 /// Upper bound on a frame's size, so a corrupt length can't trigger a huge
 /// allocation.
 pub(crate) const MAX_FRAME: usize = 16 << 20;
@@ -306,11 +310,13 @@ impl FrameReader {
 
 /// The `HELLO` feature flags of this build.
 pub(crate) const fn features() -> u32 {
-    if cfg!(feature = "h3") {
+    let quic = if cfg!(feature = "h3") {
         FEATURE_QUIC
     } else {
         0
-    }
+    };
+    let h2 = if cfg!(feature = "h2") { FEATURE_H2 } else { 0 };
+    quic | h2
 }
 
 /// `HELLO` payload: magic, protocol version, sender's httpsd version, and

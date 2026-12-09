@@ -253,16 +253,18 @@ When a new binary is installed, start it in one of two ways:
   **in place**, keeping its PID. Open connections are collected and inherited by the new
   image; meanwhile new connections wait in the kernel backlog.
 
-Open connections are not dropped or drained: with the thread-pool runtime (`run()`),
-every HTTP/1 connection — plain or TLS, including ACME certificates — moves to the new
-process at its next idle point (between two requests, nothing left to send), with its
-TLS session and any input already received. The client keeps its keep-alive connection
-and simply gets its next response from the new binary. A connection busy with a long
-response moves once that response is done. Connections that cannot move — HTTP/2 for
-now, or ones still busy after `upgrade.set_migration_timeout(…)` (default 30 s) — are
-finished by the old process (`spawn_with`) or closed (`exec_with`). The tokio and mio
-runtimes don't move connections yet: they drain theirs as before. An older new binary
-that doesn't take connections simply gets none (spawn) or closes them (exec).
+Open connections are not dropped or drained: on every runtime (`run()`, `run_mio()`,
+`run_tokio()`), each HTTP/1 and HTTP/2 connection — plain or TLS, including ACME
+certificates — moves to the new process at its next idle point (no request in
+progress, nothing left to send), with its TLS session and any input already received.
+The client keeps its connection and simply gets its next response from the new binary.
+A connection busy with a long response moves once that response is done. Connections
+that cannot move — ones still busy after `upgrade.set_migration_timeout(…)` (default
+30 s) — are finished by the old process (`spawn_with`) or closed (`exec_with`). An
+older new binary that doesn't take connections simply gets none (spawn) or closes them
+(exec); with `spawn_with`, HTTP/2 connections only go to a new binary that announces
+it can import them (others are finished by the old process), so rolling back to an
+older version doesn't cut them.
 
 HTTP/3 connections (`run_h3()`) move too, QUIC connection and all: the client keeps
 its connection and its next request is answered by the new binary. Both processes

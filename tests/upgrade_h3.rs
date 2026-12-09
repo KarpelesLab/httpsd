@@ -5,7 +5,13 @@
 //! As in `tests/upgrade.rs`, the test binary doubles as the server processes:
 //! when `HTTPSD_TEST_ROLE` is set, the `role_entry` test turns into the
 //! requested server role. The parent test drives it as an HTTP/3 client.
-#![cfg(all(unix, feature = "upgrade", feature = "h3"))]
+// `Server` is only exported along with a TCP runtime.
+#![cfg(all(
+    unix,
+    feature = "upgrade",
+    feature = "h3",
+    any(feature = "rt-threadpool", feature = "rt-tokio", feature = "rt-mio")
+))]
 
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Command, Stdio};
