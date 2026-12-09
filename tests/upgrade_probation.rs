@@ -420,7 +420,9 @@ fn crash_rolls_back_on(run: fn(Server) -> httpsd::Result<()>) {
     });
     let err = upgrade
         .spawn_with(|env| {
-            new_process("tcp", addr.port(), &[(CRASH_MS, "800".into())])
+            // Alive long enough for the prober's run of answers even on a
+            // slow machine (startup can take most of a second).
+            new_process("tcp", addr.port(), &[(CRASH_MS, "3000".into())])
                 .envs(env)
                 .spawn()
         })
